@@ -1,0 +1,270 @@
+//! Bitwarden's client-side encryption scheme (user key v1).
+//!
+//! master password --KDF--> master key --HKDF--> stretched key --unwraps--> user key
+//! The user key then unwraps organisation keys, per-item keys and every field.
+
+use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use hmac::{Hmac, Mac};
+use rand::{rngs::OsRng, RngCore};
+use rsa::{pkcs8::DecodePrivateKey, Oaep, RsaPrivateKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+type Enc = cbc::Encryptor<aes::Aes256>;
+type Dec = cbc::Decryptor<aes::Aes256>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CryptoError {
+    Malformed,
+    /// The authentication tag did not match: wrong key or tampered data.
+    BadMac,
+    /// An algorithm this client does not implement (for example v2 accounts).
+    Unsupported,
+    /// The server asked for key derivation settings that are unsafe or invalid.
+    BadKdf,
+}
+
+impl std::fmt::Display for CryptoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Malformed => "The encrypted data is malformed.",
+            Self::BadMac => "Decryption failed: wrong key or altered data.",
+            Self::Unsupported => {
+                "This account uses a newer encryption format that Cryptarch does not support yet."
+            }
+            Self::BadKdf => "The server sent unsafe key derivation settings, so sign-in was stopped.",
+        })
+    }
+}
+type Result<T> = std::result::Result<T, CryptoError>;
+
+/// AES-256 key plus HMAC-SHA256 key. Wiped from memory on drop.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct SymKey {
+    enc: [u8; 32],
+    mac: [u8; 32],
+}
+
+impl SymKey {
+    pub fn from_bytes(b: &[u8]) -> Result<Self> {
+        if b.len() != 64 {
+            return Err(CryptoError::Unsupported);
+        }
+        let mut k = SymKey { enc: [0; 32], mac: [0; 32] };
+        k.enc.copy_from_slice(&b[..32]);
+        k.mac.copy_from_slice(&b[32..]);
+        Ok(k)
+    }
+
+    pub fn generate() -> Self {
+        let mut b = Zeroizing::new([0u8; 64]);
+        OsRng.fill_bytes(&mut *b);
+        Self::from_bytes(&*b).expect("64 bytes")
+    }
+
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new([self.enc, self.mac].concat())
+    }
+
+    /// The key for one shared link, made from the seed inside it.
+    pub fn for_share(seed: &[u8]) -> Self {
+        let mut b = Zeroizing::new([0u8; 64]);
+        hkdf::Hkdf::<Sha256>::new(Some(b"bitwarden-send"), seed).expand(b"send", &mut *b).expect("valid length");
+        Self::from_bytes(&*b).expect("64 bytes")
+    }
+
+    /// Encrypt to a type 2 string: `2.iv|ciphertext|mac`.
+    pub fn encrypt(&self, plain: &[u8]) -> String {
+        let (iv, ct, tag) = self.seal(plain);
+        format!("2.{}|{}|{}", B64.encode(iv), B64.encode(ct), B64.encode(tag))
+    }
+
+    /// Encrypt to the binary form used for files: type, iv, mac, ciphertext.
+    pub fn encrypt_bytes(&self, plain: &[u8]) -> Vec<u8> {
+        let (iv, ct, tag) = self.seal(plain);
+        [&[2u8][..], &iv, &tag, &ct].concat()
+    }
+
+    fn seal(&self, plain: &[u8]) -> ([u8; 16], Vec<u8>, [u8; 32]) {
+        let mut iv = [0u8; 16];
+        OsRng.fill_bytes(&mut iv);
+        let ct = Enc::new(&self.enc.into(), &iv.into()).encrypt_padded_vec_mut::<Pkcs7>(plain);
+        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&self.mac).expect("any length");
+        m.update(&iv);
+        m.update(&ct);
+        (iv, ct, m.finalize().into_bytes().into())
+    }
+
+    pub fn decrypt(&self, s: &str) -> Result<Zeroizing<Vec<u8>>> {
+        let (ty, body) = s.split_once('.').ok_or(CryptoError::Malformed)?;
+        if ty != "2" {
+            return Err(CryptoError::Unsupported);
+        }
+        let mut parts = body.split('|').map(|p| B64.decode(p).map_err(|_| CryptoError::Malformed));
+        let mut next = || parts.next().ok_or(CryptoError::Malformed)?;
+        let (iv, ct, tag) = (next()?, next()?, next()?);
+        if iv.len() != 16 {
+            return Err(CryptoError::Malformed);
+        }
+        // Authenticate before touching the ciphertext (constant-time compare).
+        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&self.mac).expect("any length");
+        m.update(&iv);
+        m.update(&ct);
+        m.verify_slice(&tag).map_err(|_| CryptoError::BadMac)?;
+        Dec::new_from_slices(&self.enc, &iv)
+            .map_err(|_| CryptoError::Malformed)?
+            .decrypt_padded_vec_mut::<Pkcs7>(&ct)
+            .map(Zeroizing::new)
+            .map_err(|_| CryptoError::Malformed)
+    }
+
+    pub fn decrypt_str(&self, s: &str) -> Result<Zeroizing<String>> {
+        let b = self.decrypt(s)?;
+        std::str::from_utf8(&b)
+            .map(|s| Zeroizing::new(s.to_owned()))
+            .map_err(|_| CryptoError::Malformed)
+    }
+
+    pub fn unwrap_key(&self, s: &str) -> Result<SymKey> {
+        SymKey::from_bytes(&self.decrypt(s)?)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kdf {
+    /// 0 = PBKDF2-SHA256, 1 = Argon2id
+    pub kind: u32,
+    pub iterations: u32,
+    pub memory_mib: Option<u32>,
+    pub parallelism: Option<u32>,
+    pub salt: String,
+}
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct MasterKey([u8; 32]);
+
+impl MasterKey {
+    pub fn derive(password: &str, kdf: &Kdf) -> Result<Self> {
+        let mut out = [0u8; 32];
+        match kdf.kind {
+            // Floors stop a hostile server from requesting a trivially crackable hash.
+            0 if (5_000..=10_000_000).contains(&kdf.iterations) => {
+                pbkdf2::pbkdf2_hmac::<Sha256>(
+                    password.as_bytes(),
+                    kdf.salt.as_bytes(),
+                    kdf.iterations,
+                    &mut out,
+                );
+            }
+            1 => {
+                let mem = kdf.memory_mib.unwrap_or(64);
+                let par = kdf.parallelism.unwrap_or(4);
+                if !(15..=1024).contains(&mem)
+                    || !(2..=100).contains(&kdf.iterations)
+                    || !(1..=16).contains(&par)
+                {
+                    return Err(CryptoError::BadKdf);
+                }
+                let params = argon2::Params::new(mem * 1024, kdf.iterations, par, Some(32))
+                    .map_err(|_| CryptoError::BadKdf)?;
+                argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+                    .hash_password_into(
+                        password.as_bytes(),
+                        &Sha256::digest(kdf.salt.as_bytes()),
+                        &mut out,
+                    )
+                    .map_err(|_| CryptoError::BadKdf)?;
+            }
+            _ => return Err(CryptoError::BadKdf),
+        }
+        Ok(MasterKey(out))
+    }
+
+    /// What the server sees in place of the password.
+    pub fn auth_hash(&self, password: &str) -> Zeroizing<String> {
+        let mut out = Zeroizing::new([0u8; 32]);
+        pbkdf2::pbkdf2_hmac::<Sha256>(&self.0, password.as_bytes(), 1, &mut *out);
+        Zeroizing::new(B64.encode(*out))
+    }
+
+    pub fn stretch(&self) -> SymKey {
+        let hk = hkdf::Hkdf::<Sha256>::from_prk(&self.0).expect("32-byte prk");
+        let mut k = SymKey { enc: [0; 32], mac: [0; 32] };
+        hk.expand(b"enc", &mut k.enc).expect("valid length");
+        hk.expand(b"mac", &mut k.mac).expect("valid length");
+        k
+    }
+}
+
+/// Organisation keys arrive wrapped with the user's RSA key (type 4, OAEP-SHA1).
+pub fn unwrap_org_key(private: &RsaPrivateKey, s: &str) -> Result<SymKey> {
+    let (ty, body) = s.split_once('.').ok_or(CryptoError::Malformed)?;
+    let ct = B64
+        .decode(body.split('|').next().unwrap_or(""))
+        .map_err(|_| CryptoError::Malformed)?;
+    let plain = match ty {
+        "4" | "6" => private.decrypt_blinded(&mut OsRng, Oaep::new::<sha1::Sha1>(), &ct),
+        "3" | "5" => private.decrypt_blinded(&mut OsRng, Oaep::new::<Sha256>(), &ct),
+        _ => return Err(CryptoError::Unsupported),
+    };
+    SymKey::from_bytes(&Zeroizing::new(plain.map_err(|_| CryptoError::BadMac)?))
+}
+
+pub fn parse_private_key(der: &[u8]) -> Result<RsaPrivateKey> {
+    RsaPrivateKey::from_pkcs8_der(der).map_err(|_| CryptoError::Malformed)
+}
+
+pub fn uri_checksum(uri: &str) -> String {
+    B64.encode(Sha256::digest(uri.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn round_trip_and_tamper() {
+        let k = SymKey::generate();
+        let s = k.encrypt("pässword".as_bytes());
+        assert_eq!(k.decrypt_str(&s).unwrap().as_str(), "pässword");
+        assert_eq!(SymKey::generate().decrypt(&s).unwrap_err(), CryptoError::BadMac);
+        let mut p: Vec<String> = s[2..].split('|').map(String::from).collect();
+        let mut ct = B64.decode(&p[1]).unwrap();
+        ct[0] ^= 1;
+        p[1] = B64.encode(ct);
+        assert_eq!(k.decrypt(&format!("2.{}", p.join("|"))).unwrap_err(), CryptoError::BadMac);
+        assert_eq!(k.decrypt("7.abc").unwrap_err(), CryptoError::Unsupported);
+    }
+
+    /// Expected values come from an independent implementation (Python's hashlib
+    /// and hmac, see tests/vectors.py).
+    #[test]
+    fn derivation_matches_reference() {
+        let kdf = Kdf { kind: 0, iterations: 5000, memory_mib: None, parallelism: None,
+            salt: "test@example.com".into() };
+        let mk = MasterKey::derive("correct horse", &kdf).unwrap();
+        assert_eq!(hex(&mk.0), include_str!("../tests/v_master.txt").trim());
+        assert_eq!(mk.auth_hash("correct horse").as_str(), include_str!("../tests/v_auth.txt").trim());
+        assert_eq!(hex(&mk.stretch().to_bytes()), include_str!("../tests/v_stretch.txt").trim());
+    }
+
+    #[test]
+    fn argon2_matches_reference() {
+        let kdf = Kdf { kind: 1, iterations: 3, memory_mib: Some(64), parallelism: Some(4),
+            salt: "test@example.com".into() };
+        let mk = MasterKey::derive("correct horse", &kdf).unwrap();
+        assert_eq!(hex(&mk.0), include_str!("../tests/v_argon2.txt").trim());
+    }
+
+    #[test]
+    fn weak_kdf_refused() {
+        let kdf = Kdf { kind: 0, iterations: 1, memory_mib: None, parallelism: None, salt: "a".into() };
+        assert!(matches!(MasterKey::derive("x", &kdf), Err(CryptoError::BadKdf)));
+    }
+}

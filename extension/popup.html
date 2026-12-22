@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cryptarch</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/48.png" alt="">
+    <input id="query" type="text" placeholder="Search names, people, sites" aria-label="Search" autocomplete="off" spellcheck="false" hidden>
+    <strong id="title">Cryptarch</strong>
+    <button id="new" hidden>New</button>
+  </header>
+  <nav id="nav" hidden>
+    <select id="shelf" aria-label="Show"></select>
+    <button id="gen" class="quiet">Generator</button>
+    <button id="more" class="quiet" aria-expanded="false">More</button>
+  </nav>
+  <div id="menu" hidden></div>
+  <main id="main"></main>
+  <p id="toast" role="status"></p>
+  <script src="popup.js"></script>
+</body>
+</html>

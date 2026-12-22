@@ -1,0 +1,27 @@
+# Build output
+/target/
+/result
+/result-*
+.direnv/
+
+# Built programs and packages: attach these to a release instead
+*.exe
+*.tar.gz
+*.tgz
+*.zip
+*.crx
+
+# Private keys and local settings
+*.pem
+.env
+
+# Editors and systems
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Old versions waiting to be deleted
+/_to_delete/

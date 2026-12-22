@@ -1,0 +1,590 @@
+mod support;
+
+use cryptarch::{api::Factor, engine::{self, Cmd, Evt, Handle, Link}, model::{Draft, Item}, store::Store};
+use std::{path::PathBuf, time::{Duration, Instant}};
+use support::{Mock, EMAIL, PASSWORD};
+use zeroize::Zeroizing;
+
+fn dir() -> PathBuf {
+    std::env::temp_dir().join(format!("cryptarch-test-{}", uuid::Uuid::new_v4()))
+}
+fn wait<T>(h: &Handle, what: &str, f: impl Fn(Evt) -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let e = h.rx.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("timed out: {what}"));
+        if let Some(t) = f(e) {
+            return t;
+        }
+    }
+}
+fn secret(s: &str) -> Zeroizing<String> {
+    Zeroizing::new(s.into())
+}
+fn sign_in(h: &Handle, m: &Mock, pw: &str) {
+    h.send(Cmd::Login { server: m.url(), email: EMAIL.into(), password: secret(pw) });
+}
+fn vault(h: &Handle) -> Vec<Item> {
+    wait(h, "vault", |e| if let Evt::Vault { items, .. } = e { Some(items) } else { None })
+}
+/// Wait for the live link and for the first syncs to finish. Returns the vault.
+fn settle(h: &Handle) -> Vec<Item> {
+    let (mut live, mut items) = (false, None);
+    loop {
+        match h.rx.recv_timeout(Duration::from_secs(if live && items.is_some() { 1 } else { 30 })) {
+            Ok(Evt::Link(Link::Live)) => live = true,
+            Ok(Evt::Vault { items: i, .. }) => items = Some(i),
+            Ok(_) => {}
+            Err(_) if live && items.is_some() => return items.unwrap(),
+            Err(_) => panic!("never settled"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_elsewhere_show_up_at_once() {
+    let m = Mock::start(0, None, true).await;
+    for n in 0..500 {
+        m.put(m.login(&format!("Site {n}"), "me", "pw", "https://x.example"), None);
+    }
+    let h = engine::start(Store::at(dir()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    assert_eq!(settle(&h).len(), 500);
+
+    let mut times = vec![];
+    for n in 0..50 {
+        let t = Instant::now();
+        let c = m.put(m.login(&format!("New {n}"), "me", "fresh", "https://y.example"), None);
+        let item = wait(&h, "upsert", |e| if let Evt::Upsert { item, live: true } = e { Some(item) } else { None });
+        times.push(t.elapsed());
+        assert_eq!((item.id.as_str(), item.open().password.as_str()), (c["id"].as_str().unwrap(), "fresh"));
+    }
+    times.sort();
+    println!("saved elsewhere -> decrypted here: median {:?}, worst {:?}", times[25], times[49]);
+    assert!(times[25] < Duration::from_millis(100));
+
+    let id = m.ciphers.lock().unwrap().keys().next().unwrap().clone();
+    m.delete(&id);
+    assert_eq!(wait(&h, "remove", |e| if let Evt::Remove(i) = e { Some(i) } else { None }), id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn save_edit_trash_and_restore() {
+    let m = Mock::start(0, None, true).await;
+    let h = engine::start(Store::at(dir()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    vault(&h);
+    let up = |h: &Handle| *wait(h, "own save", |e| if let Evt::Upsert { item, live: false } = e { Some(item) } else { None });
+    h.send(Cmd::Save(Draft { name: "Bank".into(), username: "sam".into(), password: secret("one"), uris: vec!["https://bank.example".into()], ..Default::default() }));
+    let a = up(&h);
+    let mut d = a.draft();
+    d.password = secret("two");
+    h.send(Cmd::Save(d));
+    let b = up(&h);
+    assert_eq!((a.id == b.id, b.open().password.as_str()), (true, "two"));
+    assert_eq!(b.raw["passwordHistory"].as_array().unwrap().len(), 1);
+    h.send(Cmd::Trash(b.id.clone()));
+    assert!(up(&h).trashed);
+    h.send(Cmd::Restore(b.id.clone()));
+    assert!(!up(&h).trashed);
+    let stored = m.ciphers.lock().unwrap()[&b.id].to_string();
+    assert!(!stored.contains("Bank") && !stored.contains("\"two\""), "server must only see ciphertext");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_password_then_two_step() {
+    let m = Mock::start(0, Some("123456"), true).await;
+    let h = engine::start(Store::at(dir()), |_| {});
+    sign_in(&h, &m, "nope");
+    let msg = wait(&h, "refusal", |e| if let Evt::Notice(s) = e { Some(s) } else { None });
+    assert!(msg.contains("incorrect"), "{msg}");
+    sign_in(&h, &m, PASSWORD);
+    assert_eq!(wait(&h, "2fa", |e| if let Evt::TwoFactor(p) = e { Some(p) } else { None }), vec![0]);
+    h.send(Cmd::Factor(Factor::TwoStep { provider: 0, code: "123456".into() }));
+    vault(&h);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unlocks_from_cache_and_disk_holds_no_plaintext() {
+    let m = Mock::start(0, None, true).await;
+    m.put(m.login("Greenhouse", "sam", "tomato-Vine-9", "https://g.example"), None);
+    let d = dir();
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    settle(&h);
+    h.send(Cmd::Lock);
+    wait(&h, "lock", |e| matches!(e, Evt::Locked).then_some(()));
+    // The folder also holds the browser link's socket, which isn't a file.
+    let files: Vec<_> = std::fs::read_dir(&d).unwrap().map(|f| f.unwrap().path()).filter(|p| p.is_file()).collect();
+    assert!(files.len() >= 3);
+    for f in files {
+        let s = std::fs::read_to_string(f).unwrap();
+        for w in ["Greenhouse", "tomato", "correct horse", "\"refresh\""] {
+            assert!(!s.contains(w), "{w} found on disk");
+        }
+    }
+    h.send(Cmd::Unlock(secret("wrong")));
+    wait(&h, "refusal", |e| matches!(e, Evt::Notice(_)).then_some(()));
+    drop(h);
+
+    let h = engine::start(Store::at(d), |_| {});
+    wait(&h, "locked start", |e| matches!(e, Evt::Locked).then_some(()));
+    h.send(Cmd::Unlock(secret(PASSWORD)));
+    assert_eq!(vault(&h)[0].open().password.as_str(), "tomato-Vine-9");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn polling_covers_servers_without_live_updates() {
+    let m = Mock::start(0, None, false).await;
+    let h = engine::start(Store::at(dir()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    vault(&h);
+    m.put(m.login("Late", "a", "b", "https://l.example"), None);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    h.send(Cmd::Poke);
+    assert_eq!(vault(&h).len(), 1);
+}
+
+/// Talk to the app the way the browser does, through the real bridge program.
+struct Browser {
+    child: std::process::Child,
+    token: String,
+}
+impl Browser {
+    fn new(data: &std::path::Path) -> Self {
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_cryptarch-bridge")).env("CRYPTARCH_DATA", data)
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        Browser { child, token: "t".repeat(64) }
+    }
+    fn ask(&mut self, mut m: serde_json::Value) -> serde_json::Value {
+        use std::io::{Read, Write};
+        m["id"] = 7.into();
+        m["token"] = self.token.clone().into();
+        let b = m.to_string();
+        let i = self.child.stdin.as_mut().unwrap();
+        i.write_all(&(b.len() as u32).to_le_bytes()).and_then(|_| i.write_all(b.as_bytes())).and_then(|_| i.flush()).unwrap();
+        let o = self.child.stdout.as_mut().unwrap();
+        let mut len = [0; 4];
+        o.read_exact(&mut len).unwrap();
+        let mut b = vec![0; u32::from_le_bytes(len) as usize];
+        o.read_exact(&mut b).unwrap();
+        serde_json::from_slice(&b).unwrap()
+    }
+}
+impl Drop for Browser {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extension_searches_edits_and_saves() {
+    use serde_json::json;
+    let m = Mock::start(0, None, true).await;
+    m.put(m.login("Greenhouse", "john.smith@g.example", "tomato-Vine-9", "https://g.example"), None);
+    let mut guarded = m.login("Payroll", "sam", "topsecret-1", "https://pay.example");
+    guarded["reprompt"] = 1.into();
+    m.put(guarded, None);
+    let d = dir();
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    let mut b = Browser::new(&d);
+    wait(&h, "start", |e| matches!(e, Evt::SignedOut(_)).then_some(()));
+    assert_eq!(b.ask(json!({"cmd": "search"}))["state"], "locked");
+    sign_in(&h, &m, PASSWORD);
+    settle(&h);
+
+    // Nothing at all before the user approves.
+    for cmd in ["search", "item", "fill", "generate", "copy", "edit", "logins", "shelves"] {
+        let r = b.ask(json!({"cmd": cmd, "url": "https://g.example"}));
+        assert_eq!((r["state"].as_str(), r.as_object().unwrap().len()), (Some("unpaired"), 3), "{cmd}: {r}");
+    }
+    let r = b.ask(json!({"cmd": "pair"}));
+    let (code, print) = wait(&h, "pair", |e| if let Evt::Pair { code, print } = e { Some((code, print)) } else { None });
+    assert_eq!(r["code"], code);
+    h.send(Cmd::Pair { print, allow: true });
+    wait(&h, "paired", |e| matches!(e, Evt::Info(_)).then_some(()));
+
+    let r = b.ask(json!({"cmd": "search", "query": "jsmith", "shelf": "all"}));
+    assert_eq!((r["total"].as_u64(), r["rows"][0]["name"].as_str()), (Some(1), Some("Greenhouse")));
+    let id = r["rows"][0]["id"].clone();
+    assert!(!r.to_string().contains("tomato"), "lists carry no passwords");
+    assert_eq!(b.ask(json!({"cmd": "item", "item": id}))["password"], "tomato-Vine-9");
+
+    // Filling is tied to the site unless the user confirms.
+    let fill = |url: &str, by_hand: bool, anyway: bool| json!({"cmd": "fill", "item": id, "url": url, "fields": ["password"], "by_hand": by_hand, "anyway": anyway});
+    assert_eq!(b.ask(fill("https://g.example/login", false, false))["password"], "tomato-Vine-9");
+    assert!(b.ask(fill("https://evil.example", true, false))["password"].is_null());
+    assert!(b.ask(fill("https://evil.example", false, true))["password"].is_null());
+    assert_eq!(b.ask(fill("https://evil.example", true, true))["password"], "tomato-Vine-9");
+
+    // Protected items never reach the browser.
+    let p = b.ask(json!({"cmd": "search", "query": "payroll"}))["rows"][0]["id"].clone();
+    for r in [json!({"cmd": "item", "item": p}), json!({"cmd": "copy", "item": p, "field": "password"}),
+        json!({"cmd": "fill", "item": p, "url": "https://pay.example", "fields": ["password"], "by_hand": true, "anyway": true}),
+        json!({"cmd": "trash", "item": p})] {
+        let a = b.ask(r);
+        assert!(a["error"].is_string() && !a.to_string().contains("topsecret"), "{a}");
+    }
+
+    // Saving a typed login: known, changed, new.
+    let check = |user: &str, pw: &str, url: &str| json!({"cmd": "check", "url": url, "username": user, "password": pw});
+    assert_eq!(b.ask(check("john.smith@g.example", "tomato-Vine-9", "https://g.example"))["found"], "known");
+    let c = b.ask(check("John.Smith@g.example", "pepper", "https://g.example"));
+    assert_eq!((c["found"].as_str(), &c["item"]), (Some("changed"), &id));
+    assert_eq!(b.ask(check("jane", "x", "https://g.example"))["found"], "new");
+    assert!(b.ask(json!({"cmd": "save", "url": "https://g.example/x", "username": "", "password": "pepper", "item": id}))["saved"].is_string());
+    assert_eq!(b.ask(json!({"cmd": "item", "item": id}))["password"], "pepper");
+    assert!(b.ask(json!({"cmd": "save", "url": "https://evil.example", "password": "z", "item": id}))["error"].is_string());
+    let n = b.ask(json!({"cmd": "save", "url": "https://www.new.example/a?b=c", "username": "sam", "password": "fresh"}))["saved"].clone();
+    let i = b.ask(json!({"cmd": "item", "item": n}));
+    assert_eq!((i["name"].as_str(), i["uris"][0].as_str()), (Some("new.example"), Some("https://www.new.example")));
+
+    // Edit, delete, generate.
+    let e = b.ask(json!({"cmd": "edit", "item": n, "draft": {"name": "Renamed", "username": "sam", "password": "fresh", "uris": ["https://new.example"], "folder": "f1"}}));
+    assert_eq!(e["saved"], n);
+    assert_eq!(b.ask(json!({"cmd": "search", "shelf": "folder:f1"}))["rows"][0]["name"], "Renamed");
+    b.ask(json!({"cmd": "trash", "item": n}));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(b.ask(json!({"cmd": "search", "shelf": "trash"}))["total"], 1);
+    let g = b.ask(json!({"cmd": "generate", "recipe": {"style": "Words", "words": 900, "separator": " ", "number": false}}));
+    assert_eq!(g["password"].as_str().unwrap().split(' ').count(), 10, "limits hold");
+    b.ask(json!({"cmd": "lock"}));
+    assert_eq!(b.ask(json!({"cmd": "item", "item": id}))["state"], "locked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finds_weak_reused_and_leaked_passwords() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // A stand-in leak service that knows "password1" and records what it is sent.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::env::set_var("CRYPTARCH_LEAK_SERVICE", format!("http://{}", l.local_addr().unwrap()));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let mut b = vec![0; 4096];
+            let n = s.read(&mut b).await.unwrap();
+            log.lock().unwrap().push_str(&String::from_utf8_lossy(&b[..n]));
+            let body = "0018A45C4D1DEF81644B54AB7F969B88D65:0\r\nFA6A8F6A5B4F5C6F0B1B9E1D0C2A3B4C5D6:3\r\n".to_string()
+                + &cryptarch::health::print("password1").iter().map(|b| format!("{b:02X}")).collect::<String>()[5..] + ":2427158\r\n";
+            s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+    });
+    let m = Mock::start(0, None, true).await;
+    let long = "vK8#qLw2!zPx9@Rt5mNc";
+    for (n, p) in [("Leaky", "password1"), ("Twin A", long), ("Twin B", long), ("Good", "Xh4$wQz7&nBv2*Lk9pTs")] {
+        m.put(m.login(n, "u", p, "https://x.example"), None);
+    }
+    let h = engine::start(Store::at(dir()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    let items = settle(&h);
+    h.send(Cmd::CheckLeaks);
+    let found = wait(&h, "leaks", |e| if let Evt::Health { found, leaks_checked: true } = e { Some(found) } else { None });
+    let of = |n: &str| &found[&items.iter().find(|i| i.name == n).unwrap().id];
+    assert_eq!(of("Leaky").leaked, Some(2427158));
+    assert!(of("Leaky").score < 2 && of("Leaky").urgency() > of("Twin A").urgency());
+    assert_eq!((of("Twin A").shared, of("Twin A").leaked), (2, Some(0)));
+    assert_eq!(of("Good").urgency(), 0);
+    let sent = seen.lock().unwrap().clone();
+    let paths: Vec<&str> = sent.lines().filter(|l| l.starts_with("GET ")).collect();
+    assert_eq!(paths.len(), 3, "one lookup per distinct password");
+    assert!(paths.iter().all(|p| p.len() == "GET /range/ABCDE HTTP/1.1".len()), "only five characters leave: {paths:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn real_ssh_tools_can_use_vault_keys() {
+    use std::process::Command;
+    let d = dir();
+    std::fs::create_dir_all(&d).unwrap();
+    let sock = d.join("ssh.sock");
+    std::env::set_var("CRYPTARCH_SSH_SOCK", &sock);
+    let m = Mock::start(0, None, true).await;
+    for (name, kind) in [("ed25519", "ed25519"), ("rsa", "rsa"), ("ecdsa", "ecdsa")] {
+        let f = d.join(name);
+        assert!(Command::new("ssh-keygen").args(["-q", "-N", "", "-t", kind, "-f"]).arg(&f).status().unwrap().success());
+        let e = |s: &str| m.user.encrypt(s.as_bytes());
+        let public = std::fs::read_to_string(f.with_extension("pub")).unwrap();
+        m.put(serde_json::json!({"id": uuid::Uuid::new_v4().to_string(), "type": 5, "name": e(name), "edit": true,
+            "sshKey": {"privateKey": e(&std::fs::read_to_string(&f).unwrap()), "publicKey": e(&public), "keyFingerprint": e("x")}}), None);
+        std::fs::remove_file(&f).unwrap();
+    }
+    let store = Store::at(d.join("data"));
+    let s = cryptarch::store::Settings { ssh_agent: true, ssh_ask: true, ..store.settings() };
+    store.save_settings(&s).unwrap();
+    let h = engine::start(store, |_| {});
+    sign_in(&h, &m, PASSWORD);
+    settle(&h);
+    let run = |args: &[&str]| Command::new(args[0]).args(&args[1..]).env("SSH_AUTH_SOCK", &sock).current_dir(&d).output();
+    let listed = String::from_utf8(run(&["ssh-add", "-L"]).unwrap().stdout).unwrap();
+    assert_eq!(listed.lines().count(), 3, "{listed}");
+
+    std::fs::write(d.join("msg"), "hello").unwrap();
+    for name in ["ed25519", "rsa", "ecdsa"] {
+        let public = format!("{name}.pub");
+        let (sock, dd, p2) = (sock.clone(), d.clone(), public.clone());
+        let signer = std::thread::spawn(move || Command::new("ssh-keygen").args(["-Y", "sign", "-n", "file", "-f", &p2, "msg"]).env("SSH_AUTH_SOCK", sock).current_dir(dd).output().unwrap());
+        // It waits for the user.
+        let (ask, n) = wait(&h, "ssh question", |e| if let Evt::SshAsk { ask, name, .. } = e { Some((ask, name)) } else { None });
+        assert_eq!(n, name);
+        h.send(Cmd::Ssh { ask, allow: true, remember: name == "rsa" });
+        let o = signer.join().unwrap();
+        assert!(o.status.success(), "{name}: {}", String::from_utf8_lossy(&o.stderr));
+        let check = Command::new("sh").arg("-c").arg("ssh-keygen -Y check-novalidate -n file -s msg.sig < msg").current_dir(&d).output().unwrap();
+        assert!(check.status.success(), "{name}: bad signature");
+        std::fs::remove_file(d.join("msg.sig")).unwrap();
+    }
+    // "Until locked" is remembered; a refusal is a refusal.
+    assert!(run(&["ssh-keygen", "-Y", "sign", "-n", "file", "-f", "rsa.pub", "msg"]).unwrap().status.success());
+    let (s2, dd) = (sock.clone(), d.clone());
+    let signer = std::thread::spawn(move || Command::new("ssh-keygen").args(["-Y", "sign", "-n", "file", "-f", "ed25519.pub", "msg"]).env("SSH_AUTH_SOCK", s2).current_dir(dd).output().unwrap());
+    let ask = wait(&h, "question", |e| if let Evt::SshAsk { ask, .. } = e { Some(ask) } else { None });
+    h.send(Cmd::Ssh { ask, allow: false, remember: false });
+    assert!(!signer.join().unwrap().status.success());
+    h.send(Cmd::Lock);
+    wait(&h, "lock", |e| matches!(e, Evt::Locked).then_some(()));
+    assert!(run(&["ssh-add", "-L"]).unwrap().stdout.is_empty() || !run(&["ssh-add", "-L"]).unwrap().status.success());
+}
+
+/// Opens a shared link the way a stranger's browser does, from the link alone.
+/// The key steps are written out here on purpose, separately from the app's code.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_links_open_with_only_the_link() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use cryptarch::{crypto::SymKey, send::{Access, NewShare}};
+    let m = Mock::start(0, None, true).await;
+    let d = dir();
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    settle(&h);
+    let link = |h: &Handle| wait(h, "link", |e| if let Evt::Shared(r) = e { Some(r) } else { None });
+    let key_of = |l: &str| {
+        let (_, tail) = l.split_once("/#/send/").unwrap();
+        let (id, seed) = tail.split_once('/').unwrap();
+        assert_eq!(id, "AcCeSsId");
+        let seed = URL_SAFE_NO_PAD.decode(seed).unwrap();
+        assert_eq!(seed.len(), 16);
+        let mut k = [0u8; 64];
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(b"bitwarden-send"), &seed).expand(b"send", &mut k).unwrap();
+        (SymKey::from_bytes(&k).unwrap(), seed)
+    };
+    let new = NewShare { name: "Wifi".into(), text: secret("Password: moss-Lantern-5"), file: None, hours: 24, opens: 3, access: Access::Password(secret("tell-them")), hide_email: false };
+    h.send(Cmd::Share(new.clone()));
+    let l = link(&h).unwrap();
+    let (key, seed) = key_of(&l);
+    let sent = m.sends.lock().unwrap()[0].clone();
+    assert_eq!(key.decrypt_str(sent["text"]["text"].as_str().unwrap()).unwrap().as_str(), "Password: moss-Lantern-5");
+    assert_eq!((sent["maxAccessCount"].as_u64(), sent["authType"].as_u64(), sent["hideEmail"].as_bool()), (Some(3), Some(1), Some(false)));
+    let on_server = sent.to_string();
+    let tail = l.rsplit('/').next().unwrap();
+    assert!(!on_server.contains(tail) && !on_server.contains("moss") && !on_server.contains("Wifi") && !on_server.contains("tell-them"));
+    let mut proof = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(b"tell-them", &seed, 100_000, &mut proof);
+    assert_eq!(sent["password"], base64::engine::general_purpose::STANDARD.encode(proof));
+
+    // A file, including bytes that aren't text.
+    let content: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+    let path = d.join("Contract final.pdf");
+    std::fs::write(&path, &content).unwrap();
+    h.send(Cmd::Share(NewShare { name: "Contract".into(), file: Some(path), access: Access::Emails(vec![" Pat@Example.com ".into()]), ..new.clone() }));
+    let (key, _) = key_of(&link(&h).unwrap());
+    let sent = m.sends.lock().unwrap()[1].clone();
+    assert_eq!(key.decrypt_str(sent["file"]["fileName"].as_str().unwrap()).unwrap().as_str(), "Contract final.pdf");
+    assert_eq!(sent["emails"], "pat@example.com");
+    let up = m.upload.lock().unwrap().clone();
+    let at = up.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let blob = &up[at..at + sent["fileLength"].as_u64().unwrap() as usize];
+    assert_eq!(blob[0], 2);
+    let b = |x: &[u8]| base64::engine::general_purpose::STANDARD.encode(x);
+    let plain = key.decrypt(&format!("2.{}|{}|{}", b(&blob[1..17]), b(&blob[49..]), b(&blob[17..49]))).unwrap();
+    assert!(*plain == content);
+
+    for bad in [NewShare { text: secret(""), ..new.clone() }, NewShare { access: Access::Password(secret("")), ..new.clone() },
+        NewShare { access: Access::Emails(vec!["nope".into()]), ..new.clone() }, NewShare { file: Some(d.clone()), ..new.clone() }] {
+        h.send(Cmd::Share(bad));
+        assert!(link(&h).is_err());
+    }
+    let id = m.sends.lock().unwrap()[0]["id"].as_str().unwrap().to_owned();
+    h.send(Cmd::Unshare(id));
+    wait(&h, "removed", |e| matches!(e, Evt::Shares(s) if s.len() == 1 && s[0].name == "Contract").then_some(()));
+    assert_eq!(m.sends.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn organization_folders_are_shown_and_kept() {
+    let m = Mock::start(0, None, true).await;
+    let raw = m.put(m.shared_login("Harbour Mailbox", "office@harbour.example", "gull-Rope-88", "c3"), None);
+    let d = dir();
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    let (items, folders) = wait(&h, "vault", |e| if let Evt::Vault { items, folders } = e { Some((items, folders)) } else { None });
+    let shape: Vec<_> = folders.iter().map(|f| (f.org.as_ref().map(|o| o.1.as_str()), f.depth, f.label.as_str())).collect();
+    let org = Some("Northquay");
+    assert_eq!(shape, [(None, 0, "Home"), (None, 0, "Work"), (org, 0, "Clients"), (org, 1, "Harbour"), (org, 2, "Email"), (org, 0, "Internal")]);
+    assert_eq!((items[0].open().password.as_str(), items[0].collections.as_slice()), ("gull-Rope-88", &["c3".to_string()][..]));
+    while h.rx.recv_timeout(Duration::from_secs(1)).is_ok() {}
+    // Bitwarden's reply to an edit doesn't say which shared folders the item is in.
+    m.ciphers.lock().unwrap().get_mut(raw["id"].as_str().unwrap()).unwrap().as_object_mut().unwrap().remove("collectionIds");
+    let mut draft = items[0].draft();
+    draft.name = "Harbour Mail".into();
+    h.send(Cmd::Save(draft));
+    let after = wait(&h, "saved", |e| if let Evt::Upsert { item, .. } = e { Some(item) } else { None });
+    assert_eq!((after.name.as_str(), after.collections.len()), ("Harbour Mail", 1));
+    assert!(after.search.iter().any(|(l, v)| l == "Shared folder" && v == "Clients/Harbour/Email"));
+    // Offline start: the folders come from the local copy.
+    h.send(Cmd::Lock);
+    h.send(Cmd::Unlock(secret(PASSWORD)));
+    let n = wait(&h, "cached vault", |e| if let Evt::Vault { folders, .. } = e { Some(folders.len()) } else { None });
+    assert_eq!(n, 6);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn website_icons_are_fetched_once_and_kept_encrypted() {
+    let m = Mock::start(0, None, true).await;
+    let d = dir();
+    let ask = |h: &Handle, site: &str| {
+        h.send(Cmd::Icon(site.into()));
+        wait(h, "icon", |e| if let Evt::Icon { site: s, png } = e { (s == site).then_some(png) } else { None })
+    };
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    settle(&h);
+    let png = ask(&h, "registrar.example").expect("an icon");
+    assert_eq!(cryptarch::icons::pixels(&png).unwrap().len(), 64 * 64 * 4);
+    // The server's stand-in picture counts as no icon.
+    assert!(ask(&h, "nothing.example").is_none());
+    let asked = *m.icons.lock().unwrap();
+    assert!(ask(&h, "registrar.example").is_some());
+
+    // After a lock they come from disk, and the disk doesn't show the sites.
+    h.send(Cmd::Lock);
+    h.send(Cmd::Unlock(secret(PASSWORD)));
+    vault(&h);
+    assert_eq!(ask(&h, "registrar.example").as_deref(), Some(&*png));
+    assert!(ask(&h, "nothing.example").is_none());
+    assert_eq!(*m.icons.lock().unwrap(), asked);
+    let files: Vec<_> = std::fs::read_dir(d.join("icons")).unwrap().flatten().collect();
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|f| !f.file_name().to_string_lossy().contains("example")));
+
+    // Turned off, nothing is asked; signed out, the copies are gone.
+    h.send(Cmd::Settings(cryptarch::store::Settings { icons: false, ..Store::at(d.clone()).settings() }));
+    h.send(Cmd::Icon("billing.example".into()));
+    h.send(Cmd::SignOut);
+    wait(&h, "signed out", |e| matches!(e, Evt::SignedOut(_)).then_some(()));
+    assert_eq!(*m.icons.lock().unwrap(), asked);
+    assert!(!d.join("icons").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passkeys_need_a_yes_and_stay_in_the_app() {
+    use cryptarch::{engine::Question, passkey::{decode, encode, Passkey}};
+    use serde_json::{json, Value};
+    let m = Mock::start(0, None, true).await;
+    m.put(m.login("Garden", "sam", "pw", "https://login.garden.example"), None);
+    m.put(m.login("Elsewhere", "sam", "pw", "https://other.example"), None);
+    let d = dir();
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    let mut b = Browser::new(&d);
+    sign_in(&h, &m, PASSWORD);
+    settle(&h);
+    let page = "https://login.garden.example/start";
+    let wish = |ask: &str, create: bool| json!({"ask": ask, "create": create, "rp": "garden.example", "challenge": encode(b"challenge"), "verify": "preferred",
+        "user": encode(b"u1"), "user_name": "sam", "rp_name": "Garden"});
+    let go = |b: &mut Browser, url: &str, w: Value| b.ask(json!({"cmd": "passkey", "url": url, "passkey": w}));
+    let question = |h: &Handle| wait(h, "question", |e| if let Evt::Passkey(q) = e { Some(q) } else { None });
+    let yes = |q: &Question, n: usize| Cmd::Passkey { ask: q.ask.clone(), choice: Some(n), password: None, other: false };
+    let result = |b: &mut Browser, ask: &str| loop {
+        let r = b.ask(json!({"cmd": "passkey_result", "passkey": {"ask": ask}}));
+        if r["wait"] != true {
+            break r;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    // A browser that isn't approved, or a site using another's name, gets nothing.
+    assert_eq!(go(&mut b, page, wish("a", true))["other"], true);
+    b.ask(json!({"cmd": "pair"}));
+    let print = wait(&h, "pair", |e| if let Evt::Pair { print, .. } = e { Some(print) } else { None });
+    h.send(Cmd::Pair { print, allow: true });
+    wait(&h, "paired", |e| matches!(e, Evt::Info(_)).then_some(()));
+    assert_eq!(go(&mut b, "https://evil.example", wish("b", true))["other"], true);
+
+    // Saved into the login the site already has.
+    assert_eq!(go(&mut b, page, wish("c", true))["wait"], true);
+    let q = question(&h);
+    assert_eq!(q.choices.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Garden", "New login"]);
+    assert_eq!(b.ask(json!({"cmd": "passkey_result", "passkey": {"ask": "c"}}))["wait"], true, "nothing before the user's answer");
+    h.send(yes(&q, 0));
+    let made = result(&mut b, "c")["passkey"].clone();
+    let item = m.ciphers.lock().unwrap().values().find(|c| c["login"]["fido2Credentials"].is_array()).cloned().expect("saved on the server");
+    let stored = &item["login"]["fido2Credentials"][0];
+    assert!(!item.to_string().contains("garden") && stored["creationDate"].is_string());
+    let key = Passkey::read(|f| m.user.decrypt_str(stored[f].as_str().unwrap()).unwrap(), "").unwrap();
+    assert_eq!(encode(&key.id), made["id"].as_str().unwrap());
+    assert!(!made.to_string().contains(&*key.key));
+
+    // The site says the account has one already.
+    let mut again = wish("d", true);
+    again["ids"] = json!([made["id"]]);
+    go(&mut b, page, again);
+    let q = question(&h);
+    assert!(q.exists);
+    h.send(Cmd::Passkey { ask: q.ask, choice: None, password: None, other: false });
+    assert_eq!(result(&mut b, "d")["error"], "InvalidStateError");
+
+    // Signing in: no, then yes. Another site finds none.
+    go(&mut b, page, wish("e", false));
+    let q = question(&h);
+    h.send(Cmd::Passkey { ask: q.ask, choice: None, password: None, other: false });
+    assert_eq!(result(&mut b, "e")["error"], "NotAllowedError");
+    go(&mut b, page, wish("f", false));
+    h.send(yes(&question(&h), 0));
+    let r = result(&mut b, "f");
+    assert_eq!((r["passkey"]["id"].clone(), r["passkey"]["user"].as_str()), (made["id"].clone(), Some(&*encode(b"u1"))));
+    let mut other = wish("g", false);
+    other["rp"] = "other.example".into();
+    assert_eq!(go(&mut b, "https://other.example", other)["other"], true);
+
+    // Picked under a login box: listed first, then used without a second question.
+    let list = b.ask(json!({"cmd": "passkeys_here", "url": page, "passkey": wish("h", false)}));
+    assert_eq!((list["passkeys"].as_array().unwrap().len(), &list["passkeys"][0]["id"]), (1, &made["id"]));
+    let mut pick = wish("h", false);
+    pick["pick"] = made["id"].clone();
+    assert!(go(&mut b, page, pick)["passkey"]["signature"].is_string());
+
+    // Locked: a site with a passkey waits for the unlock, others aren't held up.
+    h.send(Cmd::Lock);
+    wait(&h, "locked", |e| matches!(e, Evt::Locked).then_some(()));
+    let mut other = wish("i", false);
+    other["rp"] = "other.example".into();
+    assert_eq!(go(&mut b, "https://other.example", other)["other"], true);
+    assert_eq!(go(&mut b, page, wish("j", false))["wait"], true);
+    h.send(Cmd::Unlock(secret(PASSWORD)));
+    h.send(yes(&question(&h), 0));
+    assert!(result(&mut b, "j")["passkey"].is_object());
+
+    // A passkey from another app that counts its uses, on a protected item.
+    let id = item["id"].as_str().unwrap().to_owned();
+    let mut c = m.ciphers.lock().unwrap()[&id].clone();
+    c["reprompt"] = 1.into();
+    c["login"]["fido2Credentials"][0]["counter"] = m.user.encrypt(b"41").into();
+    m.put(c, None);
+    // Right after an unlock it may come with the first sync instead of on its own.
+    wait(&h, "change", |e| match e {
+        Evt::Upsert { item, .. } => item.reprompt.then_some(()),
+        Evt::Vault { items, .. } => items.iter().any(|i| i.reprompt).then_some(()),
+        _ => None,
+    });
+    go(&mut b, page, wish("k", false));
+    let q = question(&h);
+    assert!(q.choices[0].protected);
+    let with = |p: &str| Cmd::Passkey { ask: "k".into(), choice: Some(0), password: Some(secret(p)), other: false };
+    h.send(with("wrong"));
+    wait(&h, "wrong", |e| matches!(e, Evt::PasskeyWrong(_)).then_some(()));
+    h.send(with(PASSWORD));
+    let auth = decode(result(&mut b, "k")["passkey"]["auth"].as_str().unwrap()).unwrap();
+    assert_eq!((auth[32] & 0x04, &auth[33..37]), (0x04, &[0, 0, 0, 42][..]), "verified, counted up");
+    let now = m.ciphers.lock().unwrap()[&id].clone();
+    assert_eq!(*m.user.decrypt_str(now["login"]["fido2Credentials"][0]["counter"].as_str().unwrap()).unwrap(), "42");
+}

@@ -1,0 +1,81 @@
+:root { color-scheme: dark; --base: #14161b; --panel: #1b1e25; --raised: #272b35; --edge: #343a47; --text: #eceef2; --muted: #a3aab8; --spark: #ffb454; --lift: #ffc780; --alert: #ff8b7a; --good: #8fd39a; --well: #0e1014; --symbol: #7fd1e0; --bar: #565e6d; }
+:root.light { color-scheme: light; --base: #fbf9f5; --panel: #f1ece3; --raised: #e8e1d5; --edge: #dcd3c3; --text: #26231f; --muted: #5c554b; --spark: #985700; --lift: #7d4700; --alert: #a93c22; --good: #3f6b22; --well: #ffffff; --symbol: #0b6470; --bar: #b5aa98; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { width: 400px; height: 560px; margin: 0; display: flex; flex-direction: column; background: var(--base); color: var(--text); font: 14px/1.45 "Segoe UI", system-ui, sans-serif; }
+header { display: flex; align-items: center; gap: 9px; padding: 12px 12px 8px; }
+header img { width: 26px; height: 26px; }
+header input { flex: 1; min-width: 0; }
+button, select, input, textarea { font: inherit; color: var(--text); border: 1px solid var(--edge); border-radius: 8px; background: var(--raised); padding: 7px 11px; }
+button { cursor: pointer; white-space: nowrap; }
+button:hover { background: var(--edge); }
+input, textarea { background: var(--well); width: 100%; }
+textarea { resize: vertical; }
+input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(--spark); }
+input[type=range] { padding: 0; accent-color: var(--spark); flex: 1; min-width: 0; }
+:focus-visible { outline: 2px solid var(--spark); outline-offset: 0; }
+.go { background: var(--spark); border-color: var(--spark); color: var(--base); font-weight: 600; }
+.go:hover { background: var(--lift); }
+.quiet { background: none; border-color: transparent; color: var(--muted); }
+.bad { color: var(--alert); }
+nav { display: flex; gap: 4px; padding: 0 12px 8px; }
+nav select { flex: 1; min-width: 0; }
+#menu { margin: 0 12px 8px; padding: 6px; background: var(--panel); border-radius: 10px; }
+#menu button { display: block; width: 100%; text-align: left; background: none; border-color: transparent; }
+#menu button:hover { background: var(--edge); }
+#menu label { padding: 7px 11px; }
+main { flex: 1; overflow: hidden auto; scrollbar-gutter: stable; padding: 0 2px 12px 12px; min-height: 0; }
+/* A slim rounded bar in the space beside the list; it widens under the pointer. */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-thumb { min-height: 36px; border: 3px solid transparent; border-radius: 5px; background: var(--bar) content-box; }
+::-webkit-scrollbar-thumb:hover { border-width: 2px; background-color: var(--muted); }
+::-webkit-scrollbar-thumb:active { border-width: 2px; background-color: var(--spark); }
+p { margin: 0 0 12px; color: var(--muted); }
+.lead { color: var(--text); font-weight: 600; margin-bottom: 4px; }
+.wide { width: 100%; }
+.pin { font: 28px/1.2 Consolas, monospace; color: var(--spark); margin: 4px 0 12px; }
+.row { display: flex; align-items: center; gap: 11px; width: 100%; text-align: left; padding: 8px 10px; border: 0; border-radius: 9px; background: none; }
+.row:hover { background: var(--raised); }
+.row.on { background: var(--edge); }
+.row > span:not(.tile) { flex: 1; min-width: 0; }
+.row b, .row small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row b, h1 { font-weight: 600; }
+small, .small { font-size: 12.5px; color: var(--muted); }
+mark { background: none; color: var(--spark); }
+.fill { padding: 4px 11px; font-size: 13px; }
+.tile { flex: none; background: var(--bg); color: var(--fg); display: grid; place-items: center; width: 34px; height: 34px; border-radius: 9px; font-weight: 600; font-size: 16px; }
+h1 { font-size: 18px; margin: 0; overflow-wrap: anywhere; }
+.head { display: flex; align-items: center; gap: 11px; margin: 4px 0 12px; }
+.acts { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
+.field { border: 1px solid var(--raised); display: flex; align-items: center; gap: 4px; background: var(--panel); border-radius: 8px; padding: 8px 6px 8px 13px; margin-bottom: 6px; }
+.field > div { flex: 1; min-width: 0; }
+.field output { display: block; overflow-wrap: anywhere; white-space: pre-wrap; }
+.field button { padding: 4px 8px; }
+.mono { font-family: Consolas, ui-monospace, monospace; }
+.d { color: var(--spark); } .s { color: var(--symbol); }
+form label, .opts label { display: block; color: var(--muted); font-size: 12.5px; margin: 9px 0 3px; }
+label.check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 14px; margin: 0; cursor: pointer; }
+.opts .acts { margin: 9px 0 0; }
+.big { font-size: 18px; background: var(--well); border-radius: 8px; padding: 13px; overflow-wrap: anywhere; min-height: 52px; }
+.seg button[aria-pressed=true] { background: var(--edge); border-color: var(--spark); }
+#toast { position: fixed; right: 12px; bottom: 12px; max-width: 340px; margin: 0; padding: 9px 14px; border-radius: 7px; background: var(--text); color: var(--base); }
+#toast:empty { display: none; }
+:root.light:not(.own) .tile:not(.pic) { background: color-mix(in srgb, var(--fg) 55%, white); color: var(--bg); }
+.twig { display: flex; align-items: center; gap: 7px; width: 100%; padding: 6px 10px 6px 8px; border: 0; background: none; text-align: left; }
+.twig:hover { background: var(--raised); }
+.twig .arrow { width: 12px; color: var(--muted); }
+.twig[aria-expanded=true] .arrow { color: var(--spark); }
+.twig .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.twig.root { font-weight: 600; }
+.twig small { font-weight: 400; }
+.code { flex-wrap: wrap; padding-bottom: 12px; }
+.otp { font-size: 22px; }
+.left { min-width: 34px; text-align: right; color: var(--spark); font-variant-numeric: tabular-nums; }
+.left.soon { color: var(--alert); }
+.field > .track { flex: 0 0 calc(100% - 7px); height: 5px; margin-top: 6px; border-radius: 3px; background: var(--edge); overflow: hidden; }
+.track i { display: block; height: 100%; border-radius: 3px; background: var(--spark); transform-origin: left; }
+@keyframes run { from { width: 100%; } to { width: 0; } }
+@keyframes heat { 0%, 66% { background: var(--spark); } 100% { background: var(--alert); } }
+.tile.pic { background: none; }
+.tile img { display: block; width: 100%; height: 100%; border-radius: inherit; box-shadow: 0 0 0 1px var(--edge); }

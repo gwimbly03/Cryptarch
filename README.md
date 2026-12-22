@@ -1,0 +1,303 @@
+# Cryptarch
+
+A fast, native desktop client for Bitwarden accounts and self-hosted
+Bitwarden-compatible servers, written in Rust. One small program, no browser engine.
+Runs on Windows and Linux.
+
+- Shows passwords saved on other devices right away
+- Fuzzy search over names, usernames, websites, folders and visible custom fields
+- Browser extension that fills in logins and saves new ones
+- Website icons on every login
+- Passkeys: save them and sign in with them in the browser
+- Folders and organizations' shared folders in one tree
+- Password generator, revisions, and a check for weak, reused and leaked passwords
+- Secure links for sharing with people outside your vault
+- SSH agent, tray icon and a quick search shortcut
+- Dark and light themes, or the colors of your Linux desktop shell
+
+This is an unofficial client. It is not made or endorsed by Bitwarden.
+
+## Run it
+
+**Windows:** double-click `Cryptarch.exe`. Windows may show a SmartScreen warning
+because the program isn't signed.
+
+**Linux:** unpack `cryptarch-linux-x86_64.tar.gz` and run `./install.sh`, or just run
+`./cryptarch`. No root needed. It works with glibc 2.31 or newer (Ubuntu 20.04, Debian 11
+and later). `./install.sh --remove` takes it out again.
+
+**NixOS and Nix:** the programs in the archive above won't start on NixOS, so use the
+flake. In this folder:
+
+    nix run path:.
+
+Or add it to your configuration:
+
+    inputs.cryptarch.url = "path:/path/to/cryptarch";
+    # then, in environment.systemPackages or home.packages:
+    inputs.cryptarch.packages.${pkgs.stdenv.hostPlatform.system}.default
+
+Without flakes, use `nix-build`, or `pkgs.callPackage /path/to/cryptarch/nix/package.nix { }`
+in your configuration.
+
+The browser extension is in `share/cryptarch/extension` of the package. `nix develop`
+gives a shell with everything needed to build.
+
+Closing the window leaves the app running for the browser, the shortcut and SSH keys.
+Quit from the tray icon, or turn this off in Settings. Settings can also start it when
+you sign in. Starting it again opens the copy that is already running.
+
+## How changes show up right away
+
+- The app keeps a connection open to the server's notification service. When any
+  device saves an item, the server says which one, and the app fetches and shows it.
+- After any dropped connection it reconnects and syncs, so nothing is missed.
+- If a server has live updates switched off, it checks every 20 seconds and
+  whenever you switch back to the window.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| Type | Search |
+| Up, Down | Move through the list |
+| Enter, Ctrl+P | Copy password |
+| Ctrl+U | Copy username |
+| Ctrl+T | Copy one-time code |
+| Ctrl+N | New login |
+| Ctrl+S | Save |
+| Ctrl+F | Go to search |
+| Ctrl+L | Lock |
+| Esc | Clear search or close |
+
+## Browser extension
+
+Works in Chrome, Brave, Edge and other Chromium browsers. Not Firefox yet.
+
+1. In Cryptarch, open Settings and choose **Set up** under Browser extension.
+2. In the browser, open the extensions page (`brave://extensions`,
+   `chrome://extensions` or `edge://extensions`) and turn on **Developer mode**.
+3. Choose **Load unpacked** and pick the `extension` folder. After `install.sh` on Linux
+   that is `~/.local/share/cryptarch-extension`.
+4. Click the Cryptarch icon, choose **Connect**, and choose **Allow** in the app if
+   both show the same code.
+
+Keep the `cryptarch` and `cryptarch-bridge` programs in the same folder. If you move the
+folder, do steps 1 and 3 again. After an update, press the reload button on the
+extension's card.
+
+The extension's window (Alt+Shift+F) can search, show, copy, add, edit, delete and
+fill in anything in the vault, generate passwords and check password health.
+Unlocking and settings stay in the app.
+
+On web pages:
+
+- Click a login box, or press Down in it, to see the logins for that site.
+- A site with one saved login is filled when the page loads. With several, the one
+  you picked last is used.
+- Extra boxes, such as an account ID for IAM users, are filled from the login's custom
+  fields. A field goes into the box with the same or a similar name. Add one with
+  **Add account ID** when editing, or type it once when signing in and save it.
+- After you sign in with a new or changed password, it offers to save it.
+- On sign-up forms, clicking the password box offers a generated password.
+- It never submits a form. Frames from other sites, and insecure pages for logins
+  saved as `https`, are never filled.
+- Filling a login on a site it isn't saved for needs a second confirmation.
+
+What the browser can reach:
+
+- An approved browser has access to the whole vault while the app is unlocked.
+  Your master password never goes there, and the extension stores no logins.
+- Items that ask for the master password again stay in the app.
+- A page can read whatever is filled into it. If you'd rather choose each time, turn
+  off "Fill in logins automatically" under More.
+
+## Passkeys
+
+With the extension connected, sites can save passkeys in Cryptarch and sign you in with
+them. They are stored in your logins the way Bitwarden does it, so they also work in
+Bitwarden's own apps, and passkeys made there work here.
+
+- When a site asks, the app opens and shows which site and account it is. Nothing is
+  signed until you say yes. **Use another device** hands over to the browser, for Windows
+  Hello, a phone or a security key.
+- Passkeys also show in the list under a login box, on sites that support it.
+- The private key stays in the app. The app checks the site's address itself, so a
+  look-alike site can't use a passkey made for the real one.
+- Some sites ask for proof that it's you. Then you type your master password, unless you
+  did so in the last 10 minutes.
+- Only ES256 passkeys, which nearly all sites use. Sites that accept only certain brands
+  of authenticator won't take them.
+- Turn this off under **Use passkeys in connected browsers** in Settings.
+
+## Quick search
+
+Press Ctrl+Alt+Space anywhere, type, and press Enter to copy the password. Settings has
+other shortcuts. On Wayland, programs can't claim shortcuts themselves: add one for
+`cryptarch --quick` in your desktop's keyboard settings.
+
+## Folders
+
+The left side is one tree: your vault, then each organization with its shared folders
+(collections), with logins inside. Click a folder to open or close it. The menu at the
+top narrows the tree to favorites, one organization, a kind of item and so on.
+Settings has a second layout with a sidebar of categories beside the tree. In the
+extension, choose **Folders** in the menu. Moving items between an organization's folders
+has to be done in Bitwarden for now.
+
+## Website icons
+
+Items show the icon of their first website. An item without one shows the icon of a
+service its name mentions, such as "Office 365" or "Cisco". Everything else shows a letter.
+
+Icons come from your own Bitwarden server (or Bitwarden's icon service, for accounts
+there), as in the official apps, so that server learns which sites are in your vault. If
+it has none, Cryptarch opens the website's home page once to look for its icon.
+Addresses inside a private network are never used for this. Copies on disk are encrypted. Turn
+this off under **Show website icons** in Settings.
+
+## Theme
+
+Settings has a dark and a light theme, or it can match your computer. The extension
+follows the app.
+
+On Linux with the [Serpantinum](https://github.com/ilyamiro/serpantinum) shell, Cryptarch
+uses the shell's colors by default ("Match my shell"), whether they come from the wallpaper
+or a preset, and changes along with them. It reads `~/.local/state/serpantinum/qs_colors.json`
+(or `QS_COLORS_JSON`, `QS_STATE_DIR` and `XDG_STATE_HOME`, as the shell does). Colors that
+would be hard to read are adjusted a little. Without the shell it matches your computer.
+
+## Sharing with people outside your vault
+
+Open a login and click the link icon (or **Share** in the extension), or use **Shared
+links** for text and files up to 100 MB. The other person opens the link in a browser;
+they don't need an account. This uses Bitwarden Send, so links also show up in
+Bitwarden's own apps.
+
+- Content is encrypted on your computer. The key is in the part of the link after `#`,
+  which browsers don't send to the server, so treat the whole link as a secret.
+- The page shows your account's email address, so people know who sent it. You can hide
+  it, but Bitwarden then warns them that the sender is hidden.
+- Links stop working after the time you choose, and you can end them at any moment.
+  They can also have a limit on opens, a password, or a list of allowed email addresses.
+- Someone who has opened a link can keep a copy. Change shared passwords afterwards.
+- On bitwarden.com, sharing files needs a paid plan, and other options may too.
+  Your organization can turn sharing off. The app shows the server's reason.
+
+## Password generator
+
+- **Random:** letters, digits and symbols, without look-alikes such as l and 1.
+- **Words:** several dictionary words, the idea from https://xkcd.com/936/
+- **Memorable:** made-up words you can say out loud.
+
+## Password revisions
+
+Every login has a **Revisions** button with its earlier passwords and when each was
+replaced. You can show, copy or restore them. Bitwarden keeps the last 5 passwords; it
+doesn't keep earlier usernames, notes or other fields.
+
+## Password health
+
+Weak and reused passwords are found on your computer. **Check for leaks** also asks Have
+I Been Pwned. It sends only the first 5 characters of each password's SHA-1 hash, which
+match hundreds of other passwords, and compares the answers locally.
+
+## SSH keys
+
+Turn on "Let ssh and git use the SSH keys in my vault" in Settings. Private keys never
+leave the app, and it asks before each use unless you say otherwise. RSA, Ed25519 and
+ECDSA keys work.
+
+- **Windows:** first turn off the "OpenSSH Authentication Agent" service, which uses the
+  same address. Git needs to use Windows' own ssh:
+  `git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe`
+- **Linux:** add the `SSH_AUTH_SOCK` line that Settings shows to your shell profile.
+
+## Search
+
+Type any part of an item's name, username, website, folder, contact details or
+visible custom fields, in any order. Letters can be skipped: `jsmith` finds
+`john.smith`. If nothing matches, one typo per word is forgiven.
+
+## Security
+
+- Your master password never leaves the computer and is never written to disk.
+- The local copy of the vault stays encrypted. It is in `%LOCALAPPDATA%\Cryptarch`
+  on Windows and `~/.local/share/Cryptarch` on Linux.
+- Passwords, notes and hidden fields are decrypted only when you open or copy an
+  item, so search doesn't look inside them.
+- Copied secrets are kept out of Windows clipboard history and cleared after 30 seconds.
+- The vault locks after 15 minutes without input. Both times are in Settings.
+- The code has not had an independent security review.
+
+## Not supported
+
+- Unlocking Cryptarch itself with a passkey, Duo or single sign-on. Authenticator, email and
+  YubiKey codes work.
+- Accounts that use Bitwarden's newer "v2" encryption. The app says so at sign-in.
+- Attachments, creating folders, deleting permanently, creating SSH keys.
+- Editing the special fields of cards, identities and SSH keys. They are shown,
+  and kept intact when you edit the rest.
+
+## Build it
+
+Install Rust from https://rustup.rs, then:
+
+    cargo build --release
+
+The programs are `cryptarch` and `cryptarch-bridge` in `target/release`. On Linux this also
+needs `pkg-config` and the OpenSSL headers (`libssl-dev` or `openssl-devel`).
+
+A Linux build that runs on other distributions, with
+[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild):
+
+    cargo zigbuild --release --bins --features vendored-openssl --target x86_64-unknown-linux-gnu.2.31
+
+Built programs are left out of git by `.gitignore`.
+
+## Try it without an account
+
+    cargo run --example mock_server
+
+Sign in with the server, email and password it prints. Opening
+http://127.0.0.1:8087/demo/add acts as another device saving a login, and
+http://127.0.0.1:8087/demo/login is a page for trying the extension.
+
+## Tests
+
+    cargo test
+
+Organization keys use the `rsa` crate, which has a known timing issue
+(RUSTSEC-2023-0071). It matters for services that decrypt on request for
+strangers; this app only decrypts locally.
+
+## Layout
+
+| File | Purpose |
+| --- | --- |
+| `src/ui.rs` | The window |
+| `src/engine.rs` | Session, sync, locking |
+| `src/remote.rs` | What the extension can ask for |
+| `src/passkey.rs`, `src/passkey_flow.rs` | Passkeys: signing, and asking the user |
+| `src/icons.rs` | Website icons |
+| `src/palette.rs` | Colors: dark, light, or from the desktop shell |
+| `src/platform.rs` | Tray, shortcut, starting at sign-in |
+| `src/send.rs` | Shared links |
+| `src/health.rs` | Weak, reused and leaked passwords |
+| `src/agent.rs` | SSH agent |
+| `flake.nix`, `nix/` | Nix package |
+| `linux/` | Linux installer and menu entry |
+| `src/search.rs` | Fuzzy search |
+| `src/bridge.rs`, `src/bin/cryptarch-bridge.rs` | Browser link |
+| `extension/` | Browser extension |
+| `src/push.rs` | Live updates |
+| `src/api.rs` | Server requests |
+| `src/model.rs` | Items, decrypting and encrypting them |
+| `src/crypto.rs` | Encryption |
+| `src/store.rs` | Files on disk |
+| `src/clip.rs`, `src/util.rs` | Clipboard, one-time codes, generator |
+
+## Credits
+
+`assets/words.txt` is the Electronic Frontier Foundation's long word list, used under
+the Creative Commons Attribution 3.0 US license.

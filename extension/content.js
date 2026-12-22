@@ -1,0 +1,411 @@
+// Finds login boxes and fills them. Never submits a form, and never changes a
+// box that already has text unless the user picked a login by hand.
+(() => {
+  "use strict";
+  if (window.__cryptarch) return;
+  window.__cryptarch = true;
+
+  const words = (e) => `${e.name} ${e.id} ${e.placeholder} ${e.getAttribute("aria-label") ?? ""}`.toLowerCase();
+  const auto = (e) => (e.getAttribute("autocomplete") ?? "").toLowerCase().split(/\s+/);
+  const visible = (e) => {
+    if (e.disabled || e.readOnly) return false;
+    const r = e.getBoundingClientRect();
+    return r.width > 20 && r.height > 8 && e.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+  };
+  const isText = (e) => ["text", "email", "tel", ""].includes(e.type);
+
+  function find() {
+    const boxes = [...document.querySelectorAll("input")].filter(visible);
+    const code = boxes.find((e) => (isText(e) || e.type === "number") && auto(e).includes("one-time-code"));
+    const passwords = boxes.filter((e) => e.type === "password" && !auto(e).includes("one-time-code"));
+    // Sign-up and change-password forms are not logins.
+    const password = passwords.find((e) => {
+      const same = passwords.filter((p) => p.form === e.form);
+      return !auto(e).includes("new-password") && (same.length === 1 || auto(e).includes("current-password"));
+    });
+    let username;
+    if (password) {
+      const before = boxes.slice(0, boxes.indexOf(password)).filter((e) => isText(e) && e !== code && e.form === password.form);
+      username = before.find((e) => auto(e).includes("username")) ?? before.at(-1);
+    } else if (!passwords.length) {
+      // First page of a two-page sign-in.
+      const loginPage = /log-?in|sign-?in|auth|sso/i.test(location.host + location.pathname);
+      username = boxes.find((e) => isText(e) && e !== code &&
+        (auto(e).includes("username") || (loginPage && (e.type === "email" || /user|e-?mail|login/.test(words(e))))));
+    }
+    // Anything else the sign-in asks for before the password, such as an account ID.
+    const extra = password
+      ? boxes.slice(0, boxes.indexOf(password)).filter((e) => isText(e) && e !== username && e !== code && e.form === password.form && !/search/i.test(words(e)))
+      : [];
+    return { username, password, code, extra };
+  }
+
+  const kinds = (f) => ["username", "password", "code"].filter((k) => f[k]);
+
+  // Everything the page calls a box, the best name first.
+  function names(e) {
+    const by = (e.getAttribute("aria-labelledby") ?? "").split(/\s+/).map((id) => id && document.getElementById(id)?.textContent);
+    const out = [e.labels?.[0]?.textContent, ...by, e.getAttribute("aria-label"), e.placeholder];
+    // Many forms put plain text next to the box instead of a real label.
+    for (let p = e.parentElement, n = 0; p && n < 3 && p.querySelectorAll("input").length === 1; p = p.parentElement, n++) {
+      const text = p.textContent.trim();
+      if (text) {
+        out.push(text);
+        break;
+      }
+    }
+    out.push(e.name, e.id);
+    return [...new Set(out.map((t) => (t ?? "").replace(/\s+/g, " ").trim()).filter((t) => t && t.length <= 60))];
+  }
+  const want = (f) => ({ kinds: kinds(f), boxes: f.extra.slice(0, 20).map(names) });
+
+  function put(e, value) {
+    // Use the browser's own setter so page frameworks notice the change.
+    e.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(e, value);
+    e.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText" }));
+    e.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  function fill(values, byHand) {
+    if (!values) return false;
+    const f = find();
+    // A different name already typed means a different account; leave it all alone.
+    if (!byHand && f.username?.value && values.username && f.username.value !== values.username) return false;
+    let done = false;
+    for (const k of ["username", "password", "code"]) {
+      if (f[k] && values[k] && (byHand || !f[k].value)) {
+        put(f[k], values[k]);
+        done = true;
+      }
+    }
+    (values.extra ?? []).forEach((v, n) => {
+      if (v && f.extra[n] && (byHand || !f.extra[n].value)) {
+        put(f.extra[n], v);
+        done = true;
+      }
+    });
+    return done;
+  }
+
+  // Ask once for each set of boxes, so pages that redraw don't cause a flood.
+  let asked = [];
+  async function look() {
+    const f = find();
+    const now = [f.username, f.password, f.code, ...f.extra];
+    if (!kinds(f).length || (now.length === asked.length && now.every((e, i) => e === asked[i]))) return;
+    asked = now;
+    try {
+      fill(await chrome.runtime.sendMessage({ type: "page", ...want(f) }), false);
+    } catch {
+      // The extension was updated or removed; this copy is finished.
+      watch.disconnect();
+    }
+  }
+
+  let timer = 0;
+  const soon = () => {
+    if (!timer) timer = setTimeout(() => { timer = 0; look(); }, 150);
+  };
+  const watch = new MutationObserver(soon);
+  watch.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["type", "style", "class", "hidden", "disabled"] });
+  // Unlocking the app and coming back should fill a form that is already open.
+  window.addEventListener("focus", () => { asked = []; soon(); });
+
+  const send = async (m) => {
+    try {
+      return await chrome.runtime.sendMessage(m);
+    } catch {
+      return null;
+    }
+  };
+
+  // ---- anything drawn on the page ----
+  // It lives in a closed shadow root the page can't read, in the browser's top
+  // layer. It shows names and usernames, never passwords.
+
+  const css = `
+    :host { all: initial; }
+    * { box-sizing: border-box; font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
+    .box { --base: #14161b; --panel: #1b1e25; --raised: #272b35; --edge: #343a47; --text: #eceef2; --muted: #a3aab8; --spark: #ffb454; --bar: #565e6d;
+      background: var(--panel); color: var(--text); border: 1px solid var(--edge); border-radius: 10px; box-shadow: 0 8px 28px #0005; padding: 6px; }
+    .box.light { --base: #fbf9f5; --panel: #fbf9f5; --raised: #f1ece3; --edge: #dcd3c3; --text: #26231f; --muted: #5c554b; --spark: #985700; --bar: #b5aa98; }
+    button { display: block; width: 100%; border: 0; border-radius: 7px; background: none; color: inherit; text-align: left; padding: 7px 10px; cursor: pointer; }
+    button:hover, button.on { background: var(--edge); }
+    button:focus-visible { outline: 2px solid var(--spark); }
+    b, small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    b { font-weight: 600; } small { font-size: 12.5px; color: var(--muted); }
+    mark { background: none; color: var(--spark); }
+    .list { overflow-y: auto; }
+    .list::-webkit-scrollbar { width: 9px; } .list::-webkit-scrollbar-track { background: transparent; }
+    .list::-webkit-scrollbar-thumb { min-height: 30px; border: 2.5px solid transparent; border-radius: 5px; background: var(--bar) content-box; }
+    .list::-webkit-scrollbar-thumb:hover { background-color: var(--muted); }
+    .ask { width: 330px; padding: 16px; } .ask p { margin: 3px 0 13px; color: var(--muted); overflow-wrap: anywhere; }
+    .row { display: flex; gap: 8px; } .row button { width: auto; background: var(--raised); border: 1px solid var(--edge); padding: 7px 13px; }
+    .row button.go { background: var(--spark); border-color: var(--spark); color: var(--base); font-weight: 600; }`;
+  // A theme is a name, or a set of colors when the app follows the desktop's.
+  const tint = (node, theme) => {
+    for (const k of ["base", "panel", "raised", "edge", "text", "muted", "spark", "bar"]) {
+      if (theme?.[k]) node.style.setProperty(`--${k}`, theme[k]); else node.style.removeProperty(`--${k}`);
+    }
+  };
+  const shade = (theme) => (theme === "light" || (theme === "system" && matchMedia("(prefers-color-scheme: light)").matches) ? " light" : "");
+
+  function layer(place) {
+    const host = document.createElement("div");
+    host.popover = "manual";
+    host.style.cssText = `all:initial;position:fixed;inset:auto;margin:0;padding:0;border:0;background:none;overflow:visible;${place}`;
+    const root = host.attachShadow({ mode: "closed" });
+    const style = document.createElement("style");
+    style.textContent = css;
+    root.append(style);
+    document.documentElement.append(host);
+    host.showPopover();
+    const born = performance.now();
+    // A real click, on something the user has been able to see: not hidden,
+    // faded out or covered by the page.
+    const genuine = (e) => {
+      if (!e.isTrusted || performance.now() - born < 250) return false;
+      for (let n = host; n; n = n.parentElement) if (Number(getComputedStyle(n).opacity) < 0.9) return false;
+      if (!host.checkVisibility({ visibilityProperty: true })) return false;
+      return !e.clientX || document.elementFromPoint(e.clientX, e.clientY) === host;
+    };
+    return { host, root, genuine, close: () => host.remove() };
+  }
+  const el = (tag, text, cls) => {
+    const e = document.createElement(tag);
+    if (text) e.textContent = text;
+    if (cls) e.className = cls;
+    return e;
+  };
+
+  // ---- the list under a login box ----
+
+  // Room for the browser's passkey message, in pixels.
+  const PASSKEY = 72;
+  let menu = null;
+  function closeMenu() {
+    latest++;
+    menu?.close();
+    menu = null;
+  }
+
+  // Where the list goes for a given number of rows. The browser shows its own
+  // passkey message right under some boxes, and nothing on a page can go on top
+  // of it, so the list opens above the box there, or below the message.
+  function place(box, rows) {
+    const at = box.getBoundingClientRect();
+    const full = Math.min(rows * 52 + 14, 280);
+    const width = Math.min(Math.max(at.width, 260), 420);
+    const gap = auto(box).includes("webauthn") ? PASSKEY : 4;
+    const over = at.top - 8;
+    const under = innerHeight - at.bottom - gap - 4;
+    const up = gap === PASSKEY ? over >= full || over > under : under < full && over > under;
+    return {
+      left: `${Math.max(4, Math.min(at.left, innerWidth - width - 4))}px`,
+      width: `${width}px`,
+      top: up ? "auto" : `${at.bottom + gap}px`,
+      bottom: up ? `${innerHeight - at.top + 4}px` : "auto",
+      height: `${Math.max(110, Math.min(full, up ? over : under))}px`,
+    };
+  }
+
+  // What to offer for a box. `query` is what has been typed into a username box.
+  async function choicesFor(box, query) {
+    const f = find();
+    if (box.type === "password" && box !== f.password) {
+      return [{ name: "Use a generated password", line: "Saved after you sign up", act: async () => {
+        const g = await send({ type: "generate" });
+        if (!g) return;
+        for (const p of document.querySelectorAll("input[type=password]")) {
+          if (visible(p) && p.form === box.form && !auto(p).includes("current-password")) put(p, g.password);
+        }
+      } }];
+    }
+    if (![f.username, f.password, f.code, ...f.extra].includes(box)) return [];
+    const r = await send({ type: "menu", query });
+    theme = r?.theme;
+    if (r?.state === "locked") return [{ name: "Unlock Cryptarch", line: "Then click the box again", act: () => send({ type: "unlock" }) }];
+    return [...await passkeys(query), ...(r?.logins ?? []).map((l) => ({
+      ...l,
+      line: l.protected ? `${l.line} · asks for your master password` : l.line,
+      act: async () => {
+        const v = await send({ type: "pick", item: l.id, ...want(find()) });
+        if (v?.error) return v.error;
+        fill(v, true);
+      },
+    }))];
+  }
+
+  // Passkeys for a page that is waiting for one.
+  async function passkeys(query) {
+    const keys = window.__cryptarchKeys;
+    const wish = keys?.waiting;
+    if (!wish) return [];
+    const q = query.trim().toLowerCase();
+    return ((await send({ type: "passkeys", wish })) ?? []).filter((k) => `${k.name} ${k.username}`.toLowerCase().includes(q)).map((k) => ({
+      name: k.username || k.name, line: `Passkey · ${k.name}`,
+      act: async () => {
+        const r = await send({ type: "passkey", wish: { ...wish, pick: k.id } });
+        if (!r?.passkey) return r?.error ? "Not signed in. Try again." : "That passkey is gone.";
+        keys.waiting = null;
+        keys.answer(wish.ask, r);
+      },
+    }));
+  }
+
+  const marked = (tag, text, at) => {
+    const e = el(tag);
+    const hit = new Set(at);
+    e.append(...(hit.size ? [...text].map((c, n) => (hit.has(n) ? el("mark", c) : c)) : [text]));
+    return e;
+  };
+
+  let theme;
+  let latest = 0;
+  async function openMenu(box, query = "") {
+    const mine = ++latest;
+    const choices = await choicesFor(box, query);
+    // A newer keystroke or click has taken over, or the user has moved on.
+    if (mine !== latest || document.activeElement !== box) return;
+    if (!choices.length) return closeMenu();
+    if (menu?.box !== box) {
+      closeMenu();
+      const m = layer("");
+      const list = el("div", "", "box list");
+      m.root.append(list);
+      menu = { box, m, list, host: m.host, close: m.close };
+    }
+    const { m, list } = menu;
+    list.className = `box list${shade(theme)}`;
+    tint(list, theme);
+    const { height, ...at } = place(box, choices.length);
+    Object.assign(m.host.style, at);
+    list.style.maxHeight = height;
+    const buttons = choices.map((c) => {
+      const b = el("button");
+      b.tabIndex = -1;
+      b.append(marked("b", c.name, c.name_at), marked("small", c.line, c.line_at));
+      const go = async () => {
+        const problem = await c.act();
+        if (problem) b.lastChild.textContent = problem;
+        else closeMenu();
+      };
+      b.addEventListener("mousedown", (e) => e.preventDefault()); // keep focus in the box
+      b.addEventListener("click", (e) => m.genuine(e) && go());
+      return { b, go };
+    });
+    list.replaceChildren(...buttons.map((x) => x.b));
+    list.scrollTop = 0;
+    // Nothing is chosen until the user presses Down, so Enter still submits.
+    let on = -1;
+    menu.key = (e) => {
+      if (e.key === "Escape") closeMenu();
+      else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        on = e.key === "ArrowDown" ? (on + 1) % buttons.length : (on <= 0 ? buttons.length : on) - 1;
+        buttons.forEach((x, n) => x.b.classList.toggle("on", n === on));
+        buttons[on].b.scrollIntoView({ block: "nearest" });
+      } else if (e.key === "Enter" && on >= 0 && m.genuine(e)) buttons[on].go();
+      else return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    };
+  }
+
+  const isBox = (e) => e instanceof HTMLInputElement && (isText(e) || e.type === "password" || e.type === "number");
+  addEventListener("click", (e) => {
+    if (e.isTrusted && isBox(e.target) && menu?.box !== e.target) openMenu(e.target);
+  }, true);
+  addEventListener("keydown", (e) => {
+    if (!e.isTrusted) return;
+    if (menu) menu.key(e);
+    else if (e.key === "ArrowDown" && isBox(e.target)) openMenu(e.target);
+    if (e.key === "Enter" && isBox(e.target)) submitted(e.target.form);
+  }, true);
+  addEventListener("input", (e) => {
+    if (!e.isTrusted || !isBox(e.target)) return;
+    // Typing a name narrows the list. What is typed into any other box,
+    // passwords above all, is never used as a search.
+    if (e.target.type !== "password" && e.target === find().username) openMenu(e.target, e.target.value);
+    else closeMenu();
+  }, true);
+  addEventListener("pointerdown", (e) => {
+    if (menu && e.target !== menu.host && e.target !== menu.box) closeMenu();
+  }, true);
+  addEventListener("scroll", (e) => {
+    if (menu && e.target !== menu.host) closeMenu();
+  }, true);
+  addEventListener("resize", closeMenu);
+
+  // ---- offering to save ----
+
+  let lastSent = "";
+  function submitted(form) {
+    const boxes = [...(form ?? document).querySelectorAll("input")];
+    // On sign-up and change forms the new password is the last one filled in.
+    const passwords = boxes.filter((e) => e.type === "password" && e.value && !auto(e).includes("one-time-code"));
+    const fresh = passwords.filter((e) => auto(e).includes("new-password"));
+    const password = (fresh.at(-1) ?? passwords.at(-1))?.value ?? "";
+    const first = passwords.length ? boxes.indexOf(passwords[0]) : boxes.length;
+    // Two-page sign-ins often repeat the name in a hidden box on the second page.
+    const texts = boxes.slice(0, first).filter((e) => (isText(e) || e.type === "hidden") && e.value);
+    const name = texts.find((e) => auto(e).includes("username")) ?? texts.filter((e) => e.type !== "hidden").at(-1) ?? find().username;
+    const username = name?.value ?? "";
+    if (!password && !(username && name === find().username)) return;
+    const others = password ? boxes.slice(0, first).filter((e) => isText(e) && visible(e) && e !== name && e.value && !auto(e).includes("one-time-code") && !/search/i.test(words(e))) : [];
+    const extras = others.slice(0, 5).map((e) => ({ label: names(e)[0] ?? "", names: names(e), value: e.value }));
+    const key = JSON.stringify([username, password, extras]);
+    if (key === lastSent) return;
+    lastSent = key;
+    // A sign-in usually loads a new page, which asks for the offer itself.
+    // This covers pages that stay put.
+    send({ type: "typed", username, password, extras }).then((o) => o && setTimeout(() => offer(), 1200));
+  }
+  addEventListener("submit", (e) => submitted(e.target), true);
+  addEventListener("click", (e) => {
+    const b = e.isTrusted && e.target instanceof Element && e.target.closest("button, input[type=submit], input[type=button], [role=button]");
+    if (b && document.querySelector("input[type=password], input[autocomplete~=username]")) submitted(b.closest("form"));
+  }, true);
+
+  let asking = false;
+  async function offer() {
+    if (window !== top || asking) return;
+    const o = await send({ type: "offer" });
+    if (!o) return;
+    asking = true;
+    const l = layer("top:14px;right:14px;");
+    const box = el("div", "", `box ask${shade(o.theme)}`);
+    tint(box, o.theme);
+    const text = el("p", o.update ? `${o.name}${o.username ? ` (${o.username})` : ""}` : `${o.username || "No username"} on ${o.host}`);
+    const row = el("div", "", "row");
+    const done = () => {
+      asking = false;
+      l.close();
+    };
+    for (const [label, answer] of [[o.update && !o.extra ? "Update" : "Save", "save"], ["Not now", "no"], ["Never here", "never"]]) {
+      const b = el("button", label, answer === "save" ? "go" : "");
+      b.addEventListener("click", async (e) => {
+        if (!l.genuine(e)) return;
+        const r = await send({ type: "answer", answer });
+        if (r?.error) text.textContent = r.error;
+        else if (answer === "save") {
+          box.replaceChildren(el("b", "Saved in Cryptarch"));
+          setTimeout(done, 1500);
+        } else done();
+      });
+      row.append(b);
+    }
+    box.append(el("b", o.extra ? `Save the ${o.extra} too?` : o.update ? "Update this password?" : "Save this login?"), text, row);
+    l.root.append(box);
+  }
+
+  chrome.runtime.onMessage.addListener((m, sender, reply) => {
+    if (sender.id !== chrome.runtime.id || sender.tab) return;
+    if (m.type === "scan") reply(want(find()));
+    if (m.type === "offer") offer();
+    if (m.type === "fill") reply(m.origin === location.origin && fill(m.values, true));
+  });
+
+  look();
+  offer();
+})();

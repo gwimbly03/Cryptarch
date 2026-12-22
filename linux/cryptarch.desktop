@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Cryptarch
+Comment=Fast client for Bitwarden-compatible vaults
+Exec=cryptarch
+Icon=cryptarch
+Terminal=false
+Categories=Utility;Security;
+StartupWMClass=cryptarch
+Actions=quick;
+
+[Desktop Action quick]
+Name=Quick search
+Exec=cryptarch --quick

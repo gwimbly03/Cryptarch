@@ -1,0 +1,1056 @@
+//! Everything that isn't drawing. Runs on its own threads and talks to the
+//! interface through channels, so the window never waits on network or crypto.
+
+use crate::{
+    agent,
+    api::{Api, ApiError, Factor, Urls},
+    bridge,
+    crypto::{self, CryptoError, Kdf, MasterKey, SymKey},
+    icons::Icons,
+    health::{self, Health, Print},
+    model::{self, Draft, Folder, Item, Keys, Kind},
+    push::{self, Push},
+    send::{self, NewShare, Share},
+    store::{Account, Settings, Store},
+    util::{unix_now, Recipe, Totp},
+};
+use rayon::prelude::*;
+use reqwest::Method;
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{atomic::{AtomicU64, Ordering}, mpsc as std_mpsc, Arc},
+    time::{Duration, Instant},
+};
+use tokio::{sync::{mpsc, oneshot}, task::JoinHandle};
+use zeroize::Zeroizing;
+
+type Secret = Zeroizing<String>;
+
+#[path = "remote.rs"]
+mod remote;
+#[path = "passkey_flow.rs"]
+mod passkey_flow;
+pub use passkey_flow::{Choice, Question};
+
+pub enum Cmd {
+    Login { server: String, email: String, password: Secret },
+    Factor(Factor),
+    SendEmailCode,
+    Unlock(Secret),
+    /// Check the master password before showing a protected item.
+    Verify { item: String, password: Secret },
+    Save(Draft),
+    Trash(String),
+    Restore(String),
+    Refresh,
+    /// The window regained focus; a good moment to check for changes.
+    Poke,
+    Settings(Settings),
+    Lock,
+    SignOut,
+    /// Register with installed browsers so the extension can reach the app.
+    SetUpBrowsers,
+    ForgetBrowsers,
+    /// The user's answer to `Evt::Pair`.
+    Pair { print: String, allow: bool },
+    Share(NewShare),
+    Unshare(String),
+    /// Ask the leak service about every password.
+    CheckLeaks,
+    /// Look up a website's icon.
+    Icon(String),
+    /// The user's answer to `Evt::Passkey`: one of the choices, another device, or no.
+    Passkey { ask: String, choice: Option<usize>, password: Option<Secret>, other: bool },
+    /// The window closed without an answer.
+    DropPasskeys,
+    /// The user's answer to `Evt::SshAsk`.
+    Ssh { ask: u64, allow: bool, remember: bool },
+}
+
+pub enum Evt {
+    SignedOut(Option<String>),
+    Locked,
+    TwoFactor(Vec<u8>),
+    NewDevice,
+    /// The vault is open. Items follow in the same event.
+    Vault { items: Vec<Item>, folders: Vec<Folder> },
+    /// `live` is true when another device made the change.
+    Upsert { item: Box<Item>, live: bool },
+    Remove(String),
+    Saved(String),
+    Verified { item: String, ok: bool },
+    Link(Link),
+    /// A short message for the user: a result or a problem.
+    Notice(String),
+    /// A browser asks to connect; the user compares the code.
+    Pair { code: String, print: String },
+    /// A program wants to use an SSH key.
+    SshAsk { ask: u64, name: String, print: String, protected: bool },
+    /// A site wants to use or make a passkey.
+    Passkey(Question),
+    /// The master password typed for it was wrong.
+    PasskeyWrong(String),
+    /// It was answered, or the page gave up.
+    PasskeyGone(String),
+    /// Weak, reused and leaked passwords by item id.
+    Health { found: HashMap<String, Health>, leaks_checked: bool },
+    Shares(Vec<Share>),
+    /// A website's icon as a PNG, or none.
+    Icon { site: String, png: Option<Arc<Vec<u8>>> },
+    /// A new link is ready, or why it isn't.
+    Shared(Result<String, String>),
+    /// The extension wants to share a file, which is picked in the app.
+    ShareFile,
+    /// Open quick search.
+    Quick,
+    /// Open the window on one item.
+    ShowItem(String),
+    /// The extension asked for a value; `secret` ones are cleared later.
+    Copy { what: String, text: Secret, secret: bool },
+    /// The extension changed the generator's settings.
+    Recipe(Recipe),
+    /// Bring the window to the front.
+    Show,
+    /// Good news that needs no action, such as a code being sent.
+    Info(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Link {
+    Connecting,
+    Live,
+    Offline,
+}
+
+pub struct Handle {
+    pub tx: mpsc::UnboundedSender<Cmd>,
+    pub rx: std_mpsc::Receiver<Evt>,
+    /// Unix time of the last input, for auto-lock.
+    pub activity: Arc<AtomicU64>,
+    rt: Option<tokio::runtime::Runtime>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // Don't hold up closing the window for a request in flight.
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+impl Handle {
+    pub fn send(&self, c: Cmd) {
+        let _ = self.tx.send(c);
+    }
+}
+
+struct Attempt {
+    api: Arc<Api>,
+    server: String,
+    email: String,
+    kdf: Kdf,
+    stretched: SymKey,
+    hash: Secret,
+    email_token: Option<String>,
+}
+
+struct Session {
+    api: Arc<Api>,
+    account: Account,
+    keys: Arc<Keys>,
+    profile: Value,
+    folders: Vec<Value>,
+    collections: Vec<Value>,
+    tree: Vec<Folder>,
+    sends: Vec<Value>,
+    health: HashMap<String, Health>,
+    /// Goes up with every change, so the extension knows when to look again.
+    version: u64,
+    items: HashMap<String, Item>,
+    /// Order in which each item was last changed, so a slow reply can't
+    /// overwrite a newer one.
+    touched: HashMap<String, u64>,
+    push: JoinHandle<()>,
+    live: bool,
+    syncing: bool,
+    sync_again: bool,
+    revision: Option<Value>,
+    last_poll: Instant,
+    saved_refresh: Secret,
+    dirty: bool,
+    leaks: HashMap<Print, u64>,
+    /// When the master password was last typed.
+    proven: Instant,
+    icons: Arc<Icons>,
+    /// Icons looked up so far; the inner value is none for sites without one.
+    pictures: HashMap<String, Option<Arc<Vec<u8>>>>,
+    fetching: HashSet<String>,
+    /// The last password made for the extension, so the app can copy it.
+    generated: Secret,
+    leaks_checked: bool,
+    recheck: bool,
+    /// SSH keys the user allowed until the vault locks.
+    ssh_allowed: HashSet<String>,
+    ssh_waiting: HashMap<u64, SshWaiting>,
+}
+
+struct SshWaiting {
+    item: Item,
+    data: Vec<u8>,
+    flags: u32,
+    reply: oneshot::Sender<Vec<u8>>,
+    since: Instant,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.push.abort();
+    }
+}
+
+enum Done {
+    Prelogin(Result<Attempt, String>),
+    Login(Box<Attempt>, Result<(String, Secret), ApiError>),
+    Unlock(Result<SymKey, CryptoError>, Account),
+    Sync(u64, Result<Value, ApiError>),
+    Revision(Result<Value, ApiError>),
+    Fetched { id: String, seq: u64, result: Result<Value, ApiError> },
+    Saved(Result<Value, ApiError>, &'static str),
+    Trashed(String, Result<Value, ApiError>),
+    /// Saved for the browser, which is waiting for the outcome.
+    Stored(oneshot::Sender<Value>, Result<Value, ApiError>),
+    Shared(Result<Value, String>, Option<oneshot::Sender<Value>>),
+    Unshared(String, Result<Value, ApiError>),
+    Health(HashMap<String, Health>),
+    Leaks(Result<HashMap<Print, u64>, String>),
+    EmailCode(Result<(), ApiError>),
+    PasskeyProof(String, usize, bool),
+    PasskeySaved(String, Value, Result<Value, ApiError>),
+    Icon(String, Result<Option<Vec<u8>>, ()>),
+    /// Only redraws the window.
+    Wake,
+}
+
+/// `notify` runs after every event; its argument is true when the window should open.
+pub fn start(store: Store, notify: impl Fn(bool) + Send + Sync + 'static) -> Handle {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2).thread_name("engine").enable_all().build().expect("runtime");
+    let (tx, cmd) = mpsc::unbounded_channel();
+    let (out, rx) = std_mpsc::channel();
+    let activity = Arc::new(AtomicU64::new(unix_now()));
+    let (done_tx, done_rx) = mpsc::unbounded_channel();
+    let (push_tx, push_rx) = mpsc::unbounded_channel();
+    let (ask_tx, ask_rx) = mpsc::unbounded_channel();
+    rt.spawn(bridge::serve(store.dir().to_owned(), ask_tx));
+    let mut e = Engine {
+        settings: store.settings(), store, out, notify: Box::new(notify), activity: activity.clone(),
+        attempt: None, session: None, epoch: 0, seq: 0, done_tx, push_tx, ssh_tx: None, ssh: None, passkeys: HashMap::new(), passkey_sites: HashSet::new(), unlocked_before: false,
+    };
+    let (ssh_tx, ssh_rx) = mpsc::unbounded_channel();
+    e.ssh_tx = Some(ssh_tx);
+    rt.spawn(e.run(cmd, done_rx, push_rx, ask_rx, ssh_rx));
+    Handle { tx, rx, activity, rt: Some(rt) }
+}
+
+struct Engine {
+    store: Store,
+    settings: Settings,
+    out: std_mpsc::Sender<Evt>,
+    notify: Box<dyn Fn(bool) + Send + Sync>,
+    activity: Arc<AtomicU64>,
+    attempt: Option<Box<Attempt>>,
+    session: Option<Session>,
+    /// Bumped on lock and sign-out; replies from an earlier epoch are dropped.
+    epoch: u64,
+    seq: u64,
+    done_tx: mpsc::UnboundedSender<(u64, Done)>,
+    push_tx: mpsc::UnboundedSender<(u64, Push)>,
+    ssh_tx: Option<mpsc::UnboundedSender<agent::Ask>>,
+    ssh: Option<JoinHandle<()>>,
+    /// Passkey requests by their name.
+    passkeys: HashMap<String, passkey_flow::Pending>,
+    passkey_sites: HashSet<[u8; 32]>,
+    unlocked_before: bool,
+}
+
+impl Engine {
+    fn emit(&self, e: Evt) {
+        let open = matches!(e, Evt::Show | Evt::ShareFile | Evt::ShowItem(_) | Evt::Quick | Evt::Pair { .. } | Evt::SshAsk { .. } | Evt::Passkey(_));
+        let _ = self.out.send(e);
+        (self.notify)(open);
+    }
+
+    fn spawn(&self, f: impl std::future::Future<Output = Done> + Send + 'static) {
+        let (tx, epoch) = (self.done_tx.clone(), self.epoch);
+        tokio::spawn(async move {
+            let _ = tx.send((epoch, f.await));
+        });
+    }
+
+    async fn run(
+        mut self,
+        mut cmd: mpsc::UnboundedReceiver<Cmd>,
+        mut done: mpsc::UnboundedReceiver<(u64, Done)>,
+        mut push: mpsc::UnboundedReceiver<(u64, Push)>,
+        mut ask: mpsc::UnboundedReceiver<bridge::Ask>,
+        mut ssh: mpsc::UnboundedReceiver<agent::Ask>,
+    ) {
+        self.switch_agent(self.settings.ssh_agent);
+        self.emit(if self.store.account().is_some() { Evt::Locked } else { Evt::SignedOut(None) });
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                c = cmd.recv() => match c { Some(c) => self.on_cmd(c), None => return },
+                Some((epoch, d)) = done.recv() => if epoch == self.epoch { self.on_done(d) },
+                Some((epoch, p)) = push.recv() => if epoch == self.epoch { self.on_push(p) },
+                Some(a) = ask.recv() => self.on_browser(a),
+                Some(a) = ssh.recv() => self.on_ssh(a),
+                _ = tick.tick() => self.on_tick(),
+            }
+        }
+    }
+
+    fn on_cmd(&mut self, c: Cmd) {
+        match c {
+            Cmd::Login { server, email, password } => {
+                self.epoch += 1;
+                self.attempt = None;
+                self.spawn(async move { Done::Prelogin(prepare(server, email, password).await) });
+            }
+            Cmd::Factor(f) => {
+                if let Some(a) = self.attempt.take() {
+                    self.try_login(a, Some(f));
+                }
+            }
+            Cmd::SendEmailCode => {
+                if let Some(a) = &self.attempt {
+                    let (api, email, hash) = (a.api.clone(), a.email.clone(), a.hash.clone());
+                    let (dev, tok) = (self.settings.device_id.clone(), a.email_token.clone());
+                    self.spawn(async move {
+                        Done::EmailCode(api.send_email_code(&email, &hash, &dev, tok.as_deref()).await)
+                    });
+                }
+            }
+            Cmd::Unlock(pw) => {
+                let Some(account) = self.store.account() else { return self.sign_out(None) };
+                self.epoch += 1;
+                self.spawn(async move {
+                    let a = account.clone();
+                    let r = blocking(move || open_user_key(&pw, &a)).await;
+                    Done::Unlock(r, account)
+                });
+            }
+            Cmd::Verify { item, password } => {
+                let Some(s) = &self.session else { return };
+                let account = s.account.clone();
+                let (out, epoch, tx) = (self.out.clone(), self.epoch, self.done_tx.clone());
+                tokio::spawn(async move {
+                    let ok = blocking(move || open_user_key(&password, &account)).await.is_ok();
+                    let _ = out.send(Evt::Verified { item, ok });
+                    let _ = tx.send((epoch, Done::Wake));
+                });
+            }
+            Cmd::Save(draft) => self.save(draft),
+            Cmd::Trash(id) => self.trash(id),
+            Cmd::Restore(id) => self.restore(id),
+            Cmd::Refresh => self.sync(),
+            Cmd::Poke => {
+                if self.session.as_ref().is_some_and(|s| s.last_poll.elapsed() > Duration::from_secs(3)) {
+                    self.poll();
+                }
+            }
+            Cmd::Settings(s) => {
+                if s.ssh_agent != self.settings.ssh_agent {
+                    self.switch_agent(s.ssh_agent);
+                }
+                // The account and paired browsers belong to the engine; the rest is the user's.
+                let old = std::mem::replace(&mut self.settings, s);
+                self.settings.server = old.server;
+                self.settings.email = old.email;
+                self.settings.device_id = old.device_id;
+                self.settings.browsers = old.browsers;
+                let _ = self.store.save_settings(&self.settings);
+            }
+            Cmd::SetUpBrowsers => self.emit(match bridge::register(self.store.dir()) {
+                Ok(()) => Evt::Info("Ready. Now add the extension to your browser.".into()),
+                Err(e) => Evt::Notice(e),
+            }),
+            Cmd::ForgetBrowsers => {
+                self.settings.browsers.clear();
+                let _ = self.store.save_settings(&self.settings);
+                self.emit(Evt::Info("All browsers disconnected".into()));
+            }
+            Cmd::Pair { print, allow } => {
+                if allow && self.session.is_some() && !self.settings.browsers.contains(&print) {
+                    self.settings.browsers.push(print);
+                    let _ = self.store.save_settings(&self.settings);
+                    self.emit(Evt::Info("Browser connected".into()));
+                }
+            }
+            Cmd::Share(new) => self.share(new, None),
+            Cmd::Unshare(id) => self.unshare(id),
+            Cmd::CheckLeaks => self.check_leaks(),
+            Cmd::Icon(site) => self.icon(site),
+            Cmd::Ssh { ask, allow, remember } => {
+                let Some(s) = &mut self.session else { return };
+                let Some(w) = s.ssh_waiting.remove(&ask).filter(|_| allow) else { return };
+                if remember && !w.item.reprompt {
+                    s.ssh_allowed.insert(w.item.id.clone());
+                }
+                sign(w.item, w.data, w.flags, w.reply);
+            }
+            Cmd::Passkey { ask, choice, password, other } => self.on_passkey(ask, choice, password, other),
+            Cmd::DropPasskeys => self.drop_passkeys(),
+            Cmd::Lock => self.lock(),
+            Cmd::SignOut => self.sign_out(None),
+        }
+    }
+
+    fn icon(&mut self, site: String) {
+        let Some(s) = self.session.as_mut().filter(|_| self.settings.icons) else { return };
+        if let Some(png) = s.pictures.get(&site).cloned() {
+            return self.emit(Evt::Icon { site, png });
+        }
+        if s.fetching.insert(site.clone()) {
+            let icons = s.icons.clone();
+            self.spawn(async move { Done::Icon(site.clone(), icons.load(site).await) });
+        }
+    }
+
+    fn trash(&self, id: String) {
+        let Some(s) = &self.session else { return };
+        let api = s.api.clone();
+        self.spawn(async move {
+            let r = api.call(Method::PUT, &format!("/ciphers/{id}/delete"), None).await;
+            Done::Trashed(id, r)
+        });
+    }
+
+    fn restore(&self, id: String) {
+        let Some(s) = &self.session else { return };
+        let api = s.api.clone();
+        self.spawn(async move { Done::Saved(api.call(Method::PUT, &format!("/ciphers/{id}/restore"), None).await, "Restored") });
+    }
+
+    fn switch_agent(&mut self, on: bool) {
+        if let Some(t) = self.ssh.take() {
+            t.abort();
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(agent::address());
+        }
+        if let Some(tx) = self.ssh_tx.clone().filter(|_| on) {
+            match agent::listen(tx) {
+                Ok(f) => self.ssh = Some(tokio::spawn(f)),
+                Err(e) => self.emit(Evt::Notice(e)),
+            }
+        }
+    }
+
+    fn on_ssh(&mut self, a: agent::Ask) {
+        // While locked there are simply no keys; ssh then tries its other ones.
+        let Some(s) = &mut self.session else { return };
+        let mut keys = s.items.values().filter(|i| i.kind == Kind::Ssh && !i.trashed && !i.archived && i.can_view);
+        match a {
+            agent::Ask::List(reply) => {
+                let mut found: Vec<_> = keys.filter_map(|i| Some((agent::public(i)?.0, i.name.clone()))).collect();
+                found.sort_by(|a, b| a.1.cmp(&b.1));
+                let _ = reply.send(found);
+            }
+            agent::Ask::Sign { key, data, flags, reply } => {
+                let Some((item, print)) = keys.find_map(|i| agent::public(i).filter(|p| p.0 == key).map(|p| (i.clone(), p.1))) else { return };
+                if !item.reprompt && (!self.settings.ssh_ask || s.ssh_allowed.contains(&item.id)) {
+                    return sign(item, data, flags, reply);
+                }
+                self.seq += 1;
+                let ask = self.seq;
+                let e = Evt::SshAsk { ask, name: item.name.clone(), print, protected: item.reprompt };
+                s.ssh_waiting.insert(ask, SshWaiting { item, data, flags, reply, since: Instant::now() });
+                self.emit(e);
+            }
+        }
+    }
+
+    fn try_login(&self, a: Box<Attempt>, factor: Option<Factor>) {
+        let dev = self.settings.device_id.clone();
+        self.spawn(async move {
+            let r = a.api.login(&a.email, &a.hash, &dev, factor.as_ref()).await;
+            Done::Login(a, r.map(|l| (l.wrapped_user_key, l.refresh_token)))
+        });
+    }
+
+    fn on_done(&mut self, d: Done) {
+        match d {
+            Done::Prelogin(Ok(a)) => self.try_login(Box::new(a), None),
+            Done::Prelogin(Err(e)) => self.emit(Evt::Notice(e)),
+            Done::Login(mut a, r) => match r {
+                Ok((wrapped, refresh)) => match a.stretched.unwrap_key(&wrapped) {
+                    Ok(user) => {
+                        let account = Account {
+                            kdf: a.kdf.clone(),
+                            wrapped_user_key: wrapped,
+                            refresh_token: user.encrypt(refresh.as_bytes()),
+                        };
+                        self.settings.server = a.server.clone();
+                        self.settings.email = a.email.clone();
+                        let _ = self.store.save_settings(&self.settings);
+                        self.store.forget_account();
+                        if self.store.save_account(&account).is_err() {
+                            self.emit(Evt::Notice("Couldn't save to disk. You'll need to sign in again next time.".into()));
+                        }
+                        self.open(a.api.clone(), account, user, refresh, None);
+                    }
+                    Err(e) => self.emit(Evt::Notice(e.to_string())),
+                },
+                Err(ApiError::TwoFactor { providers, email_token }) => {
+                    a.email_token = email_token;
+                    self.attempt = Some(a);
+                    self.emit(Evt::TwoFactor(providers));
+                }
+                Err(ApiError::NewDevice) => {
+                    self.attempt = Some(a);
+                    self.emit(Evt::NewDevice);
+                }
+                Err(e) => {
+                    // Keep the attempt so a mistyped code can be corrected.
+                    self.attempt = Some(a);
+                    self.emit(Evt::Notice(e.to_string()));
+                }
+            },
+            Done::Unlock(Ok(user), account) => {
+                let api = Urls::from_server(&self.settings.server).map(|u| Arc::new(Api::new(u)));
+                let refresh = user.decrypt_str(&account.refresh_token);
+                match (api, refresh) {
+                    (Ok(api), Ok(refresh)) => {
+                        let cached = self.store.vault();
+                        self.open(api, account, user, refresh, cached)
+                    }
+                    _ => self.sign_out(Some("Sign in again to continue.".into())),
+                }
+            }
+            Done::Unlock(Err(e), _) => self.emit(Evt::Notice(match e {
+                CryptoError::BadMac => "That master password isn't right.".into(),
+                e => e.to_string(),
+            })),
+            Done::Sync(seq, r) => self.synced(seq, r),
+            Done::Revision(r) => {
+                let Some(s) = &mut self.session else { return };
+                match r {
+                    Ok(v) => {
+                        if s.revision.as_ref() != Some(&v) {
+                            s.revision = Some(v);
+                            self.sync();
+                        }
+                    }
+                    Err(ApiError::SignedOut) => self.session_ended(),
+                    Err(_) => {}
+                }
+            }
+            Done::Fetched { id, seq, result } => {
+                let Some(s) = &self.session else { return };
+                if s.touched.get(&id).is_some_and(|t| *t > seq) {
+                    return self.fetch(id);
+                }
+                match result {
+                    Ok(v) => self.upsert(v, seq, true),
+                    Err(ApiError::NotFound) => self.remove(&id, seq),
+                    Err(ApiError::SignedOut) => self.session_ended(),
+                    Err(_) => self.sync(),
+                }
+            }
+            Done::Saved(Ok(v), what) => {
+                let id = model::text(&v, "id").unwrap_or("").to_owned();
+                self.seq += 1;
+                self.upsert(v, self.seq, false);
+                self.emit(Evt::Saved(id));
+                self.emit(Evt::Notice(what.into()));
+            }
+            Done::Trashed(id, Ok(_)) => {
+                let Some(item) = self.session.as_ref().and_then(|s| s.items.get(&id)) else { return };
+                let mut raw = (*item.raw).clone();
+                raw["deletedDate"] = json!("now");
+                self.seq += 1;
+                self.upsert(raw, self.seq, false);
+                self.emit(Evt::Notice("Moved to trash".into()));
+            }
+            Done::Saved(Err(ApiError::SignedOut), _) | Done::Trashed(_, Err(ApiError::SignedOut)) => self.session_ended(),
+            Done::Saved(Err(e), _) | Done::Trashed(_, Err(e)) => {
+                self.emit(Evt::Notice(format!("Not saved. {e}")));
+                self.sync();
+            }
+            Done::Stored(reply, Ok(v)) => {
+                let id = model::text(&v, "id").unwrap_or("").to_owned();
+                self.seq += 1;
+                self.upsert(v, self.seq, true);
+                let _ = reply.send(json!({ "state": "ready", "saved": id }));
+            }
+            Done::Stored(reply, Err(e)) => {
+                let _ = reply.send(json!({ "state": "ready", "error": format!("Not saved. {e}") }));
+            }
+            Done::Shared(Ok(v), reply) => {
+                let Some(s) = &mut self.session else { return };
+                let Some(new) = Share::from_raw(&v, &s.keys.user, &s.api.urls.share) else { return };
+                s.sends.push(v);
+                s.dirty = true;
+                s.version += 1;
+                match reply {
+                    Some(r) => { let _ = r.send(json!({ "state": "ready", "link": new.link })); }
+                    None => self.emit(Evt::Shared(Ok(new.link))),
+                }
+                self.emit_shares();
+                // A sync already on its way may not know about it yet.
+                self.sync();
+            }
+            Done::Shared(Err(e), reply) => match reply {
+                Some(r) => { let _ = r.send(json!({ "state": "ready", "error": e })); }
+                None => self.emit(Evt::Shared(Err(e))),
+            },
+            Done::Unshared(id, Ok(_)) | Done::Unshared(id, Err(ApiError::NotFound)) => {
+                if let Some(s) = &mut self.session {
+                    s.sends.retain(|v| model::text(v, "id") != Some(&id));
+                    s.dirty = true;
+                    s.version += 1;
+                }
+                self.emit_shares();
+                self.emit(Evt::Info("The link no longer works".into()));
+                self.sync();
+            }
+            Done::Unshared(_, Err(e)) => self.emit(Evt::Notice(format!("The link still works. {e}"))),
+            Done::Health(found) => {
+                let Some(s) = &mut self.session else { return };
+                s.health = found.clone();
+                s.version += 1;
+                let leaks_checked = s.leaks_checked;
+                self.emit(Evt::Health { found, leaks_checked });
+            }
+            Done::Leaks(Ok(l)) => {
+                if let Some(s) = &mut self.session {
+                    s.leaks = l;
+                    s.leaks_checked = true;
+                }
+                self.check_health();
+            }
+            Done::Leaks(Err(e)) => self.emit(Evt::Notice(e)),
+            Done::EmailCode(Ok(())) => self.emit(Evt::Info("Code sent. Check your email.".into())),
+            Done::EmailCode(Err(e)) => self.emit(Evt::Notice(e.to_string())),
+            Done::PasskeyProof(ask, choice, ok) => self.passkey_proof(ask, choice, ok),
+            Done::PasskeySaved(ask, answer, r) => self.passkey_saved(ask, answer, r),
+            Done::Icon(site, found) => {
+                let Some(s) = &mut self.session else { return };
+                s.fetching.remove(&site);
+                let png = found.clone().ok().flatten().map(Arc::new);
+                // An unreachable server is asked again later.
+                if found.is_ok() {
+                    s.pictures.insert(site.clone(), png.clone());
+                }
+                self.emit(Evt::Icon { site, png });
+            }
+            Done::Wake => (self.notify)(false),
+        }
+    }
+
+    /// Start a session. With a cached vault the list appears before any network traffic.
+    fn open(&mut self, api: Arc<Api>, account: Account, user: SymKey, refresh: Secret, cached: Option<Value>) {
+        self.epoch += 1;
+        self.attempt = None;
+        self.activity.store(unix_now(), Ordering::Relaxed);
+        let (tx, epoch, dev) = (self.push_tx.clone(), self.epoch, self.settings.device_id.clone());
+        let (api2, first, token) = (api.clone(), refresh.clone(), refresh.clone());
+        let push = tokio::spawn(async move {
+            if api2.refresh_token().await.is_empty() {
+                api2.set_refresh(token).await;
+            }
+            let (itx, mut irx) = mpsc::unbounded_channel();
+            let relay = async move {
+                while let Some(p) = irx.recv().await {
+                    if tx.send((epoch, p)).is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::join!(push::run(api2, dev, itx), relay);
+        });
+        let icons = Icons::new(api.urls.icons.clone(), self.store.dir().join("icons"), user.clone());
+        self.session = Some(Session {
+            proven: Instant::now(), icons, pictures: HashMap::new(), fetching: HashSet::new(),
+            api: api.clone(), account, profile: Value::Null, folders: vec![], collections: vec![], tree: vec![], sends: vec![], health: HashMap::new(), version: 0, items: HashMap::new(),
+            keys: Arc::new(Keys { user, orgs: HashMap::new() }), touched: HashMap::new(), push,
+            live: false, syncing: true, sync_again: false, revision: None, last_poll: Instant::now(),
+            saved_refresh: first, dirty: false, leaks: HashMap::new(), generated: Default::default(), leaks_checked: false, recheck: false,
+            ssh_allowed: HashSet::new(), ssh_waiting: HashMap::new(),
+        });
+        if let Some(v) = cached {
+            self.load(v);
+        }
+        self.emit(Evt::Link(Link::Connecting));
+        // After a fresh login the tokens are already in place.
+        let seq = self.seq;
+        self.spawn(async move {
+            if api.refresh_token().await.is_empty() {
+                api.set_refresh(refresh).await;
+            }
+            Done::Sync(seq, api.call(Method::GET, "/sync?excludeDomains=true", None).await)
+        });
+    }
+
+    fn sync(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        if s.syncing {
+            s.sync_again = true;
+            return;
+        }
+        s.syncing = true;
+        let (api, seq) = (s.api.clone(), self.seq);
+        self.spawn(async move { Done::Sync(seq, api.call(Method::GET, "/sync?excludeDomains=true", None).await) });
+    }
+
+    fn synced(&mut self, seq: u64, r: Result<Value, ApiError>) {
+        let Some(s) = &mut self.session else { return };
+        s.syncing = false;
+        let again = std::mem::take(&mut s.sync_again);
+        match r {
+            Ok(mut v) => {
+                // Changes that arrived while the sync was running win over its snapshot.
+                let newer: Vec<String> = s.touched.iter().filter(|(_, t)| **t > seq).map(|(id, _)| id.clone()).collect();
+                if !newer.is_empty() {
+                    let mut list = model::list(&v, "ciphers").to_vec();
+                    list.retain(|c| model::text(c, "id").is_none_or(|id| !newer.iter().any(|n| n == id)));
+                    list.extend(newer.iter().filter_map(|id| s.items.get(id)).map(|i| (*i.raw).clone()));
+                    v["ciphers"] = Value::Array(list);
+                }
+                s.dirty = true;
+                self.load(v);
+            }
+            Err(ApiError::SignedOut) => return self.session_ended(),
+            Err(ApiError::Offline) => {
+                let live = s.live;
+                if !live {
+                    self.emit(Evt::Link(Link::Offline));
+                }
+            }
+            Err(e) => self.emit(Evt::Notice(e.to_string())),
+        }
+        if again {
+            self.sync();
+        }
+    }
+
+    /// Replace the whole vault, decrypting the list on every core.
+    fn load(&mut self, mut v: Value) {
+        let Some(s) = &mut self.session else { return };
+        let profile = model::get(&v, "profile").clone();
+        let user = s.keys.user.clone();
+        let mut orgs = HashMap::new();
+        let private = model::text(&profile, "privateKey")
+            .and_then(|k| user.decrypt(k).ok())
+            .and_then(|der| crypto::parse_private_key(&der).ok());
+        if let Some(p) = private {
+            for o in model::list(&profile, "organizations") {
+                if let (Some(id), Some(k)) = (model::text(o, "id"), model::text(o, "key")) {
+                    if let Ok(k) = crypto::unwrap_org_key(&p, k) {
+                        orgs.insert(id.to_owned(), k);
+                    }
+                }
+            }
+        }
+        let keys = Arc::new(Keys { user, orgs });
+        let field = if v.get("ciphers").is_some() { "ciphers" } else { "Ciphers" };
+        let ciphers = match v[field].take() { Value::Array(a) => a, _ => vec![] };
+        let mut items: Vec<Item> = ciphers.into_par_iter().filter_map(|c| Item::from_raw(c, &keys)).collect();
+        s.folders = model::list(&v, "folders").to_vec();
+        s.collections = ["collections", "sharedFolders"].iter().map(|k| model::list(&v, k)).find(|l| !l.is_empty()).unwrap_or(&[]).to_vec();
+        s.sends = model::list(&v, "sends").to_vec();
+        s.profile = profile;
+        s.keys = keys;
+        s.tree = read_folders(s);
+        for i in &mut items {
+            tag(i, &s.tree);
+        }
+        s.items = items.iter().map(|i| (i.id.clone(), i.clone())).collect();
+        let folders = s.tree.clone();
+        s.recheck = true;
+        s.version += 1;
+        self.emit(Evt::Vault { items, folders });
+        self.emit_shares();
+        self.resume_passkeys();
+    }
+
+    fn upsert(&mut self, raw: Value, seq: u64, live: bool) {
+        let Some(s) = &mut self.session else { return };
+        let mut raw = raw;
+        // Some replies leave out which shared folders the item is in.
+        if model::collection_ids(&raw).is_none() {
+            if let Some(old) = model::text(&raw, "id").and_then(|id| s.items.get(id)) {
+                raw["collectionIds"] = json!(old.collections);
+            }
+        }
+        let Some(mut item) = Item::from_raw(raw, &s.keys) else { return };
+        tag(&mut item, &s.tree);
+        if item.org.as_ref().is_some_and(|o| !s.keys.orgs.contains_key(o)) {
+            // From an organisation joined since the last sync; that brings its key.
+            self.sync();
+            return;
+        }
+        s.touched.insert(item.id.clone(), seq);
+        s.items.insert(item.id.clone(), item.clone());
+        s.dirty = true;
+        s.version += 1;
+        s.recheck = true;
+        self.emit(Evt::Upsert { item: Box::new(item), live });
+    }
+
+    fn remove(&mut self, id: &str, seq: u64) {
+        let Some(s) = &mut self.session else { return };
+        s.touched.insert(id.into(), seq);
+        s.dirty = true;
+        s.version += 1;
+        s.recheck = true;
+        if s.items.remove(id).is_some() {
+            self.emit(Evt::Remove(id.into()));
+        }
+    }
+
+    fn fetch(&mut self, id: String) {
+        let Some(s) = &self.session else { return };
+        self.seq += 1;
+        let (api, seq) = (s.api.clone(), self.seq);
+        self.spawn(async move {
+            let result = api.call(Method::GET, &format!("/ciphers/{id}/details"), None).await;
+            Done::Fetched { id, seq, result }
+        });
+    }
+
+    fn on_push(&mut self, p: Push) {
+        let Some(s) = &mut self.session else { return };
+        match p {
+            Push::Up => {
+                s.live = true;
+                self.emit(Evt::Link(Link::Live));
+                // Catch anything that changed before the channel was open.
+                self.sync();
+            }
+            Push::Down => {
+                if std::mem::replace(&mut s.live, false) {
+                    self.emit(Evt::Link(Link::Connecting));
+                } else {
+                    self.emit(Evt::Link(Link::Offline));
+                }
+            }
+            // Ids go into a URL path, so only accept real ones.
+            Push::Changed(id) if uuid::Uuid::parse_str(&id).is_ok() => self.fetch(id),
+            Push::Changed(_) | Push::Resync => self.sync(),
+            Push::Deleted(id) => {
+                self.seq += 1;
+                self.remove(&id, self.seq);
+            }
+            Push::LogOut => self.session_ended(),
+        }
+    }
+
+    fn poll(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        s.last_poll = Instant::now();
+        let api = s.api.clone();
+        self.spawn(async move { Done::Revision(api.call(Method::GET, "/accounts/revision-date", None).await) });
+    }
+
+    fn shares(&self) -> Vec<Share> {
+        let Some(s) = &self.session else { return vec![] };
+        let mut all: Vec<Share> = s.sends.iter().filter_map(|v| Share::from_raw(v, &s.keys.user, &s.api.urls.share)).collect();
+        all.sort_by_key(|x| x.ends);
+        all
+    }
+
+    fn emit_shares(&self) {
+        self.emit(Evt::Shares(self.shares()));
+    }
+
+    fn share(&self, new: NewShare, reply: Option<oneshot::Sender<Value>>) {
+        let Some(s) = &self.session else { return };
+        let (api, user) = (s.api.clone(), s.keys.user.clone());
+        self.spawn(async move { Done::Shared(send::create(api, user, new).await, reply) });
+    }
+
+    fn unshare(&self, id: String) {
+        let Some(s) = &self.session else { return };
+        if uuid::Uuid::parse_str(&id).is_err() {
+            return;
+        }
+        let api = s.api.clone();
+        self.spawn(async move {
+            let r = api.call(Method::DELETE, &format!("/sends/{id}"), None).await;
+            Done::Unshared(id, r)
+        });
+    }
+
+    fn check_leaks(&self) {
+        let Some(s) = &self.session else { return };
+        let (items, known) = (s.items.values().cloned().collect(), s.leaks.clone());
+        self.spawn(async move { Done::Leaks(health::leaks(items, known).await) });
+    }
+
+    fn check_health(&self) {
+        let Some(s) = &self.session else { return };
+        let (items, leaks): (Vec<Item>, _) = (s.items.values().cloned().collect(), s.leaks.clone());
+        self.spawn(async move { Done::Health(blocking(move || health::check(&items, &leaks)).await) });
+    }
+
+    fn on_tick(&mut self) {
+        self.expire_passkeys();
+        if let Some(s) = &mut self.session {
+            // Dropping a request tells ssh no; it has given up by now anyway.
+            s.ssh_waiting.retain(|_, w| w.since.elapsed() < Duration::from_secs(90));
+            if std::mem::take(&mut s.recheck) {
+                self.check_health();
+            }
+        }
+        let limit = self.settings.lock_minutes * 60;
+        let idle = unix_now().saturating_sub(self.activity.load(Ordering::Relaxed));
+        let Some(s) = &self.session else { return };
+        if limit > 0 && idle >= limit {
+            return self.lock();
+        }
+        // Safety net for servers with live updates switched off.
+        let every = if s.live { 300 } else { 20 };
+        let due = s.last_poll.elapsed() > Duration::from_secs(every);
+        self.write_cache();
+        if due {
+            self.poll();
+        }
+    }
+
+    fn write_cache(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        if let Some(r) = s.api.refresh_token_now().filter(|r| !r.is_empty() && *r != s.saved_refresh) {
+            s.account.refresh_token = s.keys.user.encrypt(r.as_bytes());
+            if self.store.save_account(&s.account).is_ok() {
+                s.saved_refresh = r;
+            }
+        }
+        if std::mem::take(&mut s.dirty) {
+            let v = json!({ "profile": s.profile, "folders": s.folders, "collections": s.collections, "sends": s.sends, "ciphers": s.items.values().map(|i| &*i.raw).collect::<Vec<_>>() });
+            let _ = self.store.save_vault(&v);
+        }
+    }
+
+    fn save(&mut self, draft: Draft) {
+        match self.prepare_save(&draft) {
+            Ok(call) => self.spawn(async move { Done::Saved(call.await, "Saved") }),
+            Err(e) => self.emit(Evt::Notice(e)),
+        }
+    }
+
+    /// Encrypt a draft now; the returned future sends it.
+    fn prepare_save(&self, draft: &Draft) -> Result<impl std::future::Future<Output = Result<Value, ApiError>> + Send + 'static, String> {
+        self.prepare_save_with(draft, None)
+    }
+
+    fn prepare_save_with(&self, draft: &Draft, passkeys: Option<Value>) -> Result<impl std::future::Future<Output = Result<Value, ApiError>> + Send + 'static, String> {
+        let s = self.session.as_ref().ok_or("Not saved. The vault is locked.")?;
+        let user_id = model::text(&s.profile, "id").unwrap_or("");
+        let original = match &draft.id {
+            Some(id) => match s.items.get(id) {
+                Some(i) if i.can_edit => Some(i),
+                Some(_) => return Err("Not saved. You don't have permission to edit this item.".into()),
+                None => return Err("Not saved. Another device deleted this item.".into()),
+            },
+            None => None,
+        };
+        let mut req = model::to_request(draft, original, &s.keys, user_id).ok_or("Not saved. This item can't be encrypted.")?;
+        if let Some(p) = passkeys {
+            model::set_passkeys(&mut req, p);
+        }
+        let (api, id) = (s.api.clone(), draft.id.clone());
+        Ok(async move {
+            match &id {
+                Some(id) => api.call(Method::PUT, &format!("/ciphers/{id}"), Some(&req)).await,
+                None => api.call(Method::POST, "/ciphers", Some(&req)).await,
+            }
+        })
+    }
+
+    fn lock(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        self.write_cache();
+        self.note_passkey_sites();
+        self.drop_passkeys();
+        self.epoch += 1;
+        self.session = None;
+        self.emit(Evt::Locked);
+    }
+
+    fn session_ended(&mut self) {
+        self.sign_out(Some(ApiError::SignedOut.to_string()));
+    }
+
+    fn sign_out(&mut self, why: Option<String>) {
+        self.drop_passkeys();
+        self.passkey_sites.clear();
+        self.epoch += 1;
+        self.session = None;
+        self.attempt = None;
+        self.store.forget_account();
+        self.emit(Evt::SignedOut(why));
+    }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.expect("worker thread")
+}
+
+fn open_user_key(password: &str, a: &Account) -> Result<SymKey, CryptoError> {
+    MasterKey::derive(password, &a.kdf)?.stretch().unwrap_key(&a.wrapped_user_key)
+}
+
+async fn prepare(server: String, email: String, password: Secret) -> Result<Attempt, String> {
+    let email = email.trim().to_lowercase();
+    let api = Arc::new(Api::new(Urls::from_server(&server)?));
+    let kdf = api.prelogin(&email).await.map_err(|e| e.to_string())?;
+    let k = kdf.clone();
+    let (stretched, hash) = blocking(move || {
+        MasterKey::derive(&password, &k).map(|m| (m.stretch(), m.auth_hash(&password)))
+    }).await.map_err(|e| e.to_string())?;
+    Ok(Attempt { api, server, email, kdf, stretched, hash, email_token: None })
+}
+
+fn sign(item: Item, data: Vec<u8>, flags: u32, reply: oneshot::Sender<Vec<u8>>) {
+    tokio::task::spawn_blocking(move || {
+        if let Some(sig) = agent::sign(&item, &data, flags) {
+            let _ = reply.send(sig);
+        }
+    });
+}
+
+/// The user's folders and the organizations' shared ones, ready to show.
+fn read_folders(s: &Session) -> Vec<Folder> {
+    let folder = |v: &Value, name: String, org| Some(Folder { id: model::text(v, "id")?.to_owned(), label: name.clone(), name, org, depth: 0 });
+    let unreadable = || "Name can't be read".to_owned();
+    let mut all: Vec<Folder> = s.folders.iter()
+        .filter_map(|f| folder(f, model::text(f, "name").and_then(|n| s.keys.user.decrypt_str(n).ok()).map_or_else(unreadable, |n| n.to_string()), None))
+        .collect();
+    let orgs: HashMap<&str, &str> = model::list(&s.profile, "organizations").iter()
+        .filter_map(|o| Some((model::text(o, "id")?, model::text(o, "name").unwrap_or("Organization")))).collect();
+    all.extend(s.collections.iter().filter_map(|c| {
+        let org = model::text(c, "organizationId")?;
+        let name = model::text(c, "name").and_then(|n| s.keys.orgs.get(org)?.decrypt_str(n).ok()).map(|n| n.to_string())
+            // A personal space inside the organization is named after its owner.
+            .filter(|n| !n.is_empty()).or_else(|| model::text(c, "defaultUserCollectionEmail").map(String::from))
+            .unwrap_or_else(unreadable);
+        folder(c, name, Some((org.to_owned(), orgs.get(org).copied().unwrap_or("Organization").to_owned())))
+    }));
+    model::arrange(all)
+}
+
+/// Make an item findable by the shared folders and organization it belongs to.
+fn tag(i: &mut Item, tree: &[Folder]) {
+    for f in tree.iter().filter(|f| i.collections.contains(&f.id)) {
+        i.search.push(("Shared folder".into(), f.name.clone()));
+    }
+    if let Some((_, name)) = tree.iter().filter_map(|f| f.org.as_ref()).find(|o| i.org.as_ref() == Some(&o.0)) {
+        i.search.push(("Organization".into(), name.clone()));
+    }
+}
