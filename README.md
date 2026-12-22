@@ -92,7 +92,9 @@ Unlocking and settings stay in the app.
 
 On web pages:
 
-- Click a login box, or press Down in it, to see the logins for that site.
+- Click a login box, or press Down in it, to see the logins for that site. Type to
+  narrow the list, step through it with Tab, go back with Ctrl+P or Shift+Tab, and press
+  Enter to fill in the highlighted login. Down and Up work too. Esc closes the list.
 - A site with one saved login is filled when the page loads. With several, the one
   you picked last is used.
 - Extra boxes, such as an account ID for IAM users, are filled from the login's custom

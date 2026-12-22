@@ -132,6 +132,8 @@
     .box.light { --base: #fbf9f5; --panel: #fbf9f5; --raised: #f1ece3; --edge: #dcd3c3; --text: #26231f; --muted: #5c554b; --spark: #985700; --bar: #b5aa98; }
     button { display: block; width: 100%; border: 0; border-radius: 7px; background: none; color: inherit; text-align: left; padding: 7px 10px; cursor: pointer; }
     button:hover, button.on { background: var(--edge); }
+    button.on { position: relative; padding-right: 60px; }
+    button.on::after { content: "Enter"; position: absolute; right: 9px; top: 50%; transform: translateY(-50%); padding: 1px 6px; font-size: 11px; color: var(--muted); border: 1px solid var(--bar); border-radius: 5px; }
     button:focus-visible { outline: 2px solid var(--spark); }
     b, small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     b { font-weight: 600; } small { font-size: 12.5px; color: var(--muted); }
@@ -228,6 +230,7 @@
     if (r?.state === "locked") return [{ name: "Unlock Cryptarch", line: "Then click the box again", act: () => send({ type: "unlock" }) }];
     return [...await passkeys(query), ...(r?.logins ?? []).map((l) => ({
       ...l,
+      login: true,
       line: l.protected ? `${l.line} · asks for your master password` : l.line,
       act: async () => {
         const v = await send({ type: "pick", item: l.id, ...want(find()) });
@@ -244,7 +247,7 @@
     if (!wish) return [];
     const q = query.trim().toLowerCase();
     return ((await send({ type: "passkeys", wish })) ?? []).filter((k) => `${k.name} ${k.username}`.toLowerCase().includes(q)).map((k) => ({
-      name: k.username || k.name, line: `Passkey · ${k.name}`,
+      login: true, name: k.username || k.name, line: `Passkey · ${k.name}`,
       act: async () => {
         const r = await send({ type: "passkey", wish: { ...wish, pick: k.id } });
         if (!r?.passkey) return r?.error ? "Not signed in. Try again." : "That passkey is gone.";
@@ -297,12 +300,22 @@
     });
     list.replaceChildren(...buttons.map((x) => x.b));
     list.scrollTop = 0;
-    // Nothing is chosen until the user presses Down, so Enter still submits.
+    // Nothing is chosen until the user presses Tab or Down, so Enter still submits.
     let on = -1;
+    // Tab steps through logins like the Down key; Shift+Tab and Ctrl+P go back.
+    // Other lists, such as the one that offers to unlock, leave these to the page.
+    const cycles = choices.some((c) => c.login);
+    const step = (e) => {
+      if (e.key === "ArrowDown") return 1;
+      if (e.key === "ArrowUp") return -1;
+      if (!cycles || e.altKey || e.metaKey) return 0;
+      if (e.key === "Tab" && !e.ctrlKey) return e.shiftKey ? -1 : 1;
+      return e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "p" ? -1 : 0;
+    };
     menu.key = (e) => {
       if (e.key === "Escape") closeMenu();
-      else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-        on = e.key === "ArrowDown" ? (on + 1) % buttons.length : (on <= 0 ? buttons.length : on) - 1;
+      else if (step(e)) {
+        on = step(e) > 0 ? (on + 1) % buttons.length : (on <= 0 ? buttons.length : on) - 1;
         buttons.forEach((x, n) => x.b.classList.toggle("on", n === on));
         buttons[on].b.scrollIntoView({ block: "nearest" });
       } else if (e.key === "Enter" && on >= 0 && m.genuine(e)) buttons[on].go();
