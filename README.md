@@ -364,14 +364,16 @@ strangers; this app only decrypts locally.
 
 ## Releases
 
-GitHub tests every push on Windows and Linux and builds the programs; they are at the bottom
-of the run's page under **Actions**. To release a version, raise it in `Cargo.toml` and
-`extension/manifest.json`, commit, and push a tag with the same number:
+GitHub tests every push on Windows and Linux and packs the programs; they are at the bottom
+of the run's page under **Actions**. To release a version, raise the number and get the change
+onto `main`:
 
-    git tag v0.10.0
-    git push origin v0.10.0
+    python tools/version.py 0.11.0
+    git commit -am "Version 0.11.0"
+    git push
 
-The programs then wait in a draft under **Releases** until you publish it.
+Once everything passes on `main`, it adds the tag `v0.11.0` and publishes the packages under
+**Releases**. A push without a new number is tested and packed, but not released.
 
 ## Layout
 
@@ -396,7 +398,7 @@ The programs then wait in a draft under **Releases** until you publish it.
 | `src/search.rs` | Fuzzy search |
 | `src/bridge.rs`, `src/relay.rs` | Browser link: the app's side, and the browser's |
 | `extension/`, `tools/firefox.py` | Browser extension, and its Firefox version |
-| `.github/workflows/rust.yml` | Tests and builds on GitHub |
+| `.github/workflows/rust.yml`, `tools/version.py` | Tests, packages and releases on GitHub |
 | `src/push.rs` | Live updates |
 | `src/api.rs` | Server requests |
 | `src/model.rs` | Items, decrypting and encrypting them |

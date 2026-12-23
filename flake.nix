@@ -21,7 +21,12 @@
       devShells = each (pkgs: {
         default = pkgs.mkShell {
           inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.default ];
-          packages = [ pkgs.clippy pkgs.rustfmt pkgs.rust-analyzer ];
+          packages = [
+            pkgs.clippy
+            pkgs.rustfmt
+            pkgs.rust-analyzer
+            (pkgs.python3.withPackages (ps: [ ps.argon2-cffi ]))
+          ];
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath
             self.packages.${pkgs.stdenv.hostPlatform.system}.default.runtimeLibs;
         };

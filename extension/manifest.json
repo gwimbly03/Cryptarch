@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Cryptarch",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "description": "Search, fill in and save logins with the Cryptarch desktop app. Unofficial Bitwarden-compatible client.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmLdlpPUPFln0o8DUxcKsLnr05GtAXvxa7LfgJ4f2IT6jEj+lYj1hDRO0uAoywCHkQ/M1+wjmhCBh0ND6hMBfLoLoNngJkkh6rWEDady7ekatBT8fiF4XtIT9y4ecmD3ZNlO+Mce/Yt+dVzMJfJIbHoBVVYGA2gzMBoND2/W0kZ4F5tXOvX58Kb0KSsbBBN8n/ymTPshI/145HOJyNjFHUsM8wL97c6jxTJbPbvOLiUPjvwnDNoE3LQB19vhpktPvdVfJqcZTAjhRQzHaDlvE8ugS+FwidKoZTBVMDwe6JoiUGMElPKT/D90tEavKQRJNCq0ivkEVvIoZEPSd3rcq8wIDAQAB",
   "minimum_chrome_version": "116",

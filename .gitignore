@@ -2,7 +2,10 @@
 /target/
 /result
 /result-*
+
+# direnv cache and local overrides (keep .envrc under version control)
 .direnv/
+.envrc.local
 
 # Built programs and packages: attach these to a release instead
 *.exe
