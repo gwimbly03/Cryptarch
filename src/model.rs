@@ -210,7 +210,73 @@ pub fn set_passkeys(req: &mut Value, all: Value) {
     }
 }
 
+/// A file on an item.
+#[derive(Clone)]
+pub struct Attachment {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    /// None for old files, which use the item's own key.
+    pub key: Option<SymKey>,
+}
+
+/// Set a field, whichever way the server capitalises it.
+pub fn put(v: &mut Value, name: &str, to: Value) {
+    map_remove(v, name);
+    v[name] = to;
+}
+
+/// Decrypt everything in a stored object, with names as Bitwarden exports them.
+fn clear(k: &SymKey, v: &Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Object(m.iter().filter(|(n, _)| !n.eq_ignore_ascii_case("uriChecksum")).map(|(n, v)| {
+            let mut c = n.chars();
+            (c.next().map(|f| f.to_ascii_lowercase()).into_iter().chain(c).collect(), clear(k, v))
+        }).collect()),
+        Value::Array(a) => a.iter().map(|x| clear(k, x)).collect(),
+        // Dates and such aren't encrypted; what can't be decrypted is left out.
+        Value::String(s) if s.as_bytes().get(1) == Some(&b'.') && s.contains('|') => k.decrypt_str(s).map_or(Value::Null, |p| Value::String(p.to_string())),
+        other => other.clone(),
+    }
+}
+
 impl Item {
+    /// The whole item in the clear, for a backup. None if it can't be decrypted.
+    pub fn export(&self) -> Option<Value> {
+        let k = self.key.as_ref().filter(|_| self.broken.is_none())?;
+        let raw = &*self.raw;
+        let mut out = json!({
+            "id": self.id, "organizationId": null, "collectionIds": null, "folderId": self.folder, "type": get(raw, "type"),
+            "name": self.name, "notes": clear(k, get(raw, "notes")), "favorite": self.favorite, "reprompt": self.reprompt as u8,
+            "fields": clear(k, get(raw, "fields")), "passwordHistory": clear(k, get(raw, "passwordHistory")),
+            "creationDate": get(raw, "creationDate"), "revisionDate": get(raw, "revisionDate"), "archivedDate": get(raw, "archivedDate"), "deletedDate": null,
+        });
+        for part in ["login", "card", "identity", "secureNote", "sshKey", "bankAccount", "driversLicense", "passport"] {
+            let v = get(raw, part);
+            if v.is_object() {
+                out[part] = clear(k, v);
+            }
+        }
+        // An old copy of the first address; all of them are in `uris`.
+        if let Some(l) = out.get_mut("login") {
+            map_remove(l, "uri");
+        }
+        Some(out)
+    }
+
+    pub fn attachments(&self) -> Vec<Attachment> {
+        let Some(k) = self.key.as_ref() else { return vec![] };
+        list(&self.raw, "attachments").iter().filter_map(|a| {
+            let size = get(a, "size");
+            Some(Attachment {
+                id: text(a, "id")?.into(),
+                name: dec(k, a, "fileName").to_string(),
+                size: size.as_u64().or_else(|| size.as_str()?.parse().ok()).unwrap_or(0),
+                key: text(a, "key").and_then(|s| k.unwrap_key(s).ok()),
+            })
+        }).collect()
+    }
+
     pub fn from_raw(raw: Value, keys: &Keys) -> Option<Item> {
         let id = text(&raw, "id")?.to_owned();
         let kind = match get(&raw, "type").as_i64() {
@@ -498,6 +564,9 @@ pub struct Folder {
     pub label: String,
     /// Whether the user may put items in it.
     pub writable: bool,
+    /// Whether the user may rename it, and delete it.
+    pub manage: bool,
+    pub removable: bool,
 }
 
 /// Sort folders and nest `A/B` under `A` where `A` exists, as Bitwarden does.
@@ -756,7 +825,7 @@ mod tests {
 
     #[test]
     fn folders_nest_under_existing_parents() {
-        let f = |name: &str, org: Option<&str>| Folder { id: name.into(), name: name.into(), org: org.map(|o| (o.into(), o.into())), depth: 0, label: String::new(), writable: true };
+        let f = |name: &str, org: Option<&str>| Folder { id: name.into(), name: name.into(), org: org.map(|o| (o.into(), o.into())), depth: 0, label: String::new(), writable: true, manage: true, removable: true };
         let got = arrange(vec![f("Work/Servers/DB", None), f("Work", None), f("Home/Bills", None), f("work extras", None), f("Work/Servers", None), f("Work/X", Some("Acme"))]);
         let shape: Vec<_> = got.iter().map(|f| (f.depth, f.label.as_str())).collect();
         assert_eq!(shape, [(0, "Home/Bills"), (0, "Work"), (1, "Servers"), (2, "DB"), (0, "work extras"), (0, "Work/X")]);

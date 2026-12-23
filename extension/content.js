@@ -4,6 +4,20 @@
   "use strict";
   if (window.__cryptarch) return;
   window.__cryptarch = true;
+  // An update cuts this copy off and puts a new one in the page. They can't see
+  // each other, so this one stops by itself as soon as it notices.
+  const runtime = chrome.runtime;
+  const life = new AbortController();
+  const { signal } = life;
+  const cutOff = () => {
+    if (runtime?.id) return false;
+    if (!signal.aborted) {
+      life.abort();
+      watch.disconnect();
+      closeMenu();
+    }
+    return true;
+  };
 
   const words = (e) => `${e.name} ${e.id} ${e.placeholder} ${e.getAttribute("aria-label") ?? ""}`.toLowerCase();
   const auto = (e) => (e.getAttribute("autocomplete") ?? "").toLowerCase().split(/\s+/);
@@ -47,6 +61,44 @@
     return [];
   }
 
+  // ---- making an account, or setting a password ----
+  // Many of these have a single password box and don't mark it as a new one, so
+  // it goes by the wording, and by what else is asked for: a sign-in never wants
+  // to know someone's first name.
+  const NEW = /\b(new|create|choose|set|confirm|repeat|re ?enter|re ?type|verify|initial|temporary)\b.{0,20}\bpass(word|phrase)\b|\bpass(word|phrase) ?(again|confirm)/;
+  const PERSON = /\b(first|last|given|family|middle|display|full|sur) ?name\b|\bbirth(day|date)?\b|\bdate of birth\b/;
+  const RULES = /strong enough|pass(word|phrase) strength|at least (\d+|\w+) (characters|letters|digits|numbers|of the following)|(must|should) (contain|include|be at least|be between)|combination of/;
+  const JOIN = /^(sign ?up|register|join|create( an| a| your| my| new)* (account|user|profile|login)|add( a| new)* (user|account|member)|get started)\b/;
+  const ENTER = /^(log ?in|sign ?in|log ?on|sign ?on)\b/;
+  // Boxes the user said are for signing in after all.
+  const known = new WeakSet();
+  const near = (e) => {
+    // The text that belongs to this box and to no other one.
+    let area = e.parentElement;
+    for (let p = area, n = 0; p && n < 5 && [...p.querySelectorAll("input")].filter((i) => isText(i) || i.type === "password").length === 1; p = p.parentElement, n++) area = p;
+    return plain(area?.textContent.slice(0, 600) ?? "");
+  };
+  function isNew(e, boxes) {
+    if (known.has(e) || auto(e).includes("current-password")) return false;
+    if (auto(e).includes("new-password")) return true;
+    const said = plain(names(e).join(" "));
+    if (/\b(current|old|existing) ?pass/.test(said)) return false;
+    if (NEW.test(said) || clearlyNew(e, boxes)) return true;
+    const area = e.form ?? e.closest("[role=dialog], main, [role=main]") ?? document.body;
+    const buttons = [...area.querySelectorAll("button, input[type=submit], [role=button]")].filter((b) => b.checkVisibility())
+      .map((b) => plain(b.value || b.textContent || b.getAttribute("aria-label") || "").trim());
+    if (buttons.some((b) => ENTER.test(b))) return false;
+    return buttons.some((b) => JOIN.test(b));
+  }
+  // What only a new account or password asks for, whatever else is on the page.
+  const clearlyNew = (e, boxes) => RULES.test(near(e)) || boxes.some((b) => isText(b) && b.form === e.form &&
+      (auto(b).some((a) => ["given-name", "family-name", "bday"].includes(a)) || PERSON.test(plain(names(b).join(" ")))));
+  // A new password's box, also while the page shows what is in it.
+  const newBox = (e) => {
+    if (e.type !== "password" && !(e.type === "text" && /^(new |confirm |choose a? ?|create a? ?)?pass(word|phrase)\b/.test(plain(names(e)[0] ?? "")))) return false;
+    return isNew(e, [...document.querySelectorAll("input")].filter(visible));
+  };
+
   function find() {
     const boxes = [...document.querySelectorAll("input")].filter(visible);
     const digits = findCode(boxes);
@@ -55,7 +107,7 @@
     // Sign-up and change-password forms are not logins.
     const password = passwords.find((e) => {
       const same = passwords.filter((p) => p.form === e.form);
-      return !auto(e).includes("new-password") && (same.length === 1 || auto(e).includes("current-password"));
+      return (same.length === 1 || known.has(e) || auto(e).includes("current-password")) && !isNew(e, boxes);
     });
     let username;
     if (password) {
@@ -147,7 +199,7 @@
   const watch = new MutationObserver(soon);
   watch.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["type", "style", "class", "hidden", "disabled"] });
   // Unlocking the app and coming back should fill a form that is already open.
-  window.addEventListener("focus", () => { asked = []; soon(); });
+  window.addEventListener("focus", () => { asked = []; soon(); }, { signal });
 
   const send = async (m) => {
     try {
@@ -163,25 +215,36 @@
 
   const css = `
     :host { all: initial; }
-    * { box-sizing: border-box; font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
+    * { box-sizing: border-box; font: 14px/1.35 "Segoe UI", system-ui, sans-serif; }
     .box { --base: #14161b; --panel: #1b1e25; --raised: #272b35; --edge: #343a47; --text: #eceef2; --muted: #a3aab8; --spark: #ffb454; --bar: #565e6d;
-      background: var(--panel); color: var(--text); border: 1px solid var(--edge); border-radius: 10px; box-shadow: 0 8px 28px #0005; padding: 6px; }
-    .box.light { --base: #fbf9f5; --panel: #fbf9f5; --raised: #f1ece3; --edge: #dcd3c3; --text: #26231f; --muted: #5c554b; --spark: #985700; --bar: #b5aa98; }
-    button { display: block; width: 100%; border: 0; border-radius: 7px; background: none; color: inherit; text-align: left; padding: 7px 10px; cursor: pointer; }
-    button:hover, button.on { background: var(--edge); }
-    button.on { position: relative; padding-right: 60px; }
-    button.on::after { content: "Enter"; position: absolute; right: 9px; top: 50%; transform: translateY(-50%); padding: 1px 6px; font-size: 11px; color: var(--muted); border: 1px solid var(--bar); border-radius: 5px; }
+      background: var(--panel); color: var(--text); border: 1px solid var(--edge); border-radius: 12px; box-shadow: 0 10px 30px #0006; padding: 5px; }
+    .box.light { --base: #fbf9f5; --panel: #fbf9f5; --raised: #f1ece3; --edge: #dcd3c3; --text: #26231f; --muted: #5c554b; --spark: #985700; --bar: #b5aa98; box-shadow: 0 10px 30px #0003; }
+    svg { display: block; width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+    button { border: 0; background: none; color: inherit; text-align: left; cursor: pointer; }
     button:focus-visible { outline: 2px solid var(--spark); }
+    .list > button { display: flex; align-items: center; gap: 11px; width: 100%; height: 50px; border-radius: 8px; padding: 0 9px; }
+    .list > button:hover, .list > button.on { background: var(--raised); }
+    .list > button > span:nth-child(2) { flex: 1; min-width: 0; }
+    .tile { flex: none; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; font-size: 15px; font-weight: 600; background: var(--bg, var(--raised)); color: var(--fg, var(--spark)); }
+    .list > button.on .tile.plain, .list > button:hover .tile.plain { background: var(--edge); }
+    .light .tile:not(.plain) { background: color-mix(in srgb, var(--fg) 55%, white); color: var(--bg); }
+    .key { display: none; flex: none; padding: 1px 7px; font-size: 11.5px; color: var(--muted); border: 1px solid var(--bar); border-radius: 5px; }
+    button.on .key { display: block; }
     b, small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     b { font-weight: 600; } small { font-size: 12.5px; color: var(--muted); }
     mark { background: none; color: var(--spark); }
     .list { overflow-y: auto; }
-    .list::-webkit-scrollbar { width: 9px; } .list::-webkit-scrollbar-track { background: transparent; }
-    .list::-webkit-scrollbar-thumb { min-height: 30px; border: 2.5px solid transparent; border-radius: 5px; background: var(--bar) content-box; }
+    .list::-webkit-scrollbar { width: 10px; } .list::-webkit-scrollbar-track { background: transparent; }
+    .list::-webkit-scrollbar-thumb { min-height: 36px; border: 3px solid transparent; border-radius: 5px; background: var(--bar) content-box; }
     .list::-webkit-scrollbar-thumb:hover { background-color: var(--muted); }
-    .ask { width: 330px; padding: 16px; } .ask p { margin: 3px 0 13px; color: var(--muted); overflow-wrap: anywhere; }
-    .row { display: flex; gap: 8px; } .row button { width: auto; background: var(--raised); border: 1px solid var(--edge); padding: 7px 13px; }
-    .row button.go { background: var(--spark); border-color: var(--spark); color: var(--base); font-weight: 600; }`;
+    .ask { width: 340px; padding: 15px; }
+    .top { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; } .top > div { min-width: 0; }
+    .top b { font-size: 15px; } .top p { margin: 1px 0 0; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+    .mark { width: 38px; height: 38px; stroke-linecap: butt; }
+    .row { display: flex; gap: 7px; }
+    .row button { flex: 1; padding: 8px 6px; border-radius: 8px; background: var(--raised); text-align: center; white-space: nowrap; }
+    .row button:hover { background: var(--edge); }
+    .row button.go { background: var(--spark); color: var(--base); font-weight: 600; } .row button.go:hover { background: color-mix(in srgb, var(--spark) 85%, white); }`;
   // A theme is a name, or a set of colors when the app follows the desktop's.
   const tint = (node, theme) => {
     for (const k of ["base", "panel", "raised", "edge", "text", "muted", "spark", "bar"]) {
@@ -218,6 +281,40 @@
     return e;
   };
 
+  // Small pictures, the same as in the extension's window. The page's own rules
+  // could block website icons here, so logins get their colored letter.
+  const svg = (tag, props, ...kids) => {
+    const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(props)) e.setAttribute(k, v);
+    e.append(...kids);
+    return e;
+  };
+  const ICONS = {
+    passkey: "M8 11.5a4 4 0 1 0 0 8a4 4 0 1 0 0-8M11 12.7L19.5 4.2M15.5 8.2l3 3M18 5.7l2 2",
+    lock: "M6.5 11h11A1.5 1.5 0 0 1 19 12.5v6a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 18.5v-6A1.5 1.5 0 0 1 6.5 11M8 11V8a4 4 0 0 1 8 0v3",
+    dice: "M6.5 4h11A2.5 2.5 0 0 1 20 6.5v11a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 17.5v-11A2.5 2.5 0 0 1 6.5 4M8.7 8.7v.01M15.3 8.7v.01M12 12v.01M8.7 15.3v.01M15.3 15.3v.01",
+  };
+  const TILES = [["#4a3416", "#ffc578"], ["#1c4034", "#8fe3bc"], ["#1d3a5c", "#9ccbff"], ["#522a31", "#ffb0b4"], ["#3a3160", "#cdbdff"], ["#3f401b", "#e3e08a"], ["#17434c", "#8fe2ee"]];
+  function tile(name, picture) {
+    const t = el("span", "", picture ? "tile plain" : "tile");
+    if (picture) {
+      t.append(svg("svg", { viewBox: "0 0 24 24" }, svg("path", { d: ICONS[picture] })));
+      return t;
+    }
+    let h = 5381;
+    for (const b of new TextEncoder().encode(name)) h = (Math.imul(h, 33) ^ b) >>> 0;
+    const own = Array.isArray(theme?.tiles) ? theme.tiles : TILES;
+    const [bg, fg] = own[(h >>> 3) % own.length];
+    t.style.setProperty("--bg", bg);
+    t.style.setProperty("--fg", fg);
+    t.textContent = (name.match(/[\p{L}\p{N}]/u)?.[0] ?? "?").toUpperCase();
+    return t;
+  }
+  const emblem = () => svg("svg", { viewBox: "0 0 64 64", class: "mark" },
+    svg("circle", { cx: 32, cy: 32, r: 28, pathLength: 360, "stroke-dasharray": "96 24", transform: "rotate(-78 32 32)", stroke: "var(--text)", "stroke-width": 6.4 }),
+    svg("circle", { cx: 32, cy: 32, r: 19, pathLength: 360, "stroke-dasharray": "140 40", transform: "rotate(-20 32 32)", stroke: "var(--bar)", "stroke-width": 4.2 }),
+    svg("path", { d: "M32 23a5.8 5.8 0 0 1 2.4 11L36.8 42.2h-9.6L29.6 34A5.8 5.8 0 0 1 32 23", fill: "var(--spark)", stroke: "none" }));
+
   // ---- the list under a login box ----
 
   // Room for the browser's passkey message, in pixels.
@@ -234,8 +331,8 @@
   // of it, so the list opens above the box there, or below the message.
   function place(box, rows) {
     const at = box.getBoundingClientRect();
-    const full = Math.min(rows * 52 + 14, 280);
-    const width = Math.min(Math.max(at.width, 260), 420);
+    const full = Math.min(rows * 50 + 12, 312);
+    const width = Math.min(Math.max(at.width, 280), 420);
     const gap = auto(box).includes("webauthn") ? PASSKEY : 4;
     const over = at.top - 8;
     const under = innerHeight - at.bottom - gap - 4;
@@ -252,23 +349,27 @@
   // What to offer for a box. `query` is what has been typed into a username box.
   async function choicesFor(box, query) {
     const f = find();
-    if (box.type === "password" && box !== f.password && !f.digits.includes(box)) {
-      return [{ name: "Use a generated password", line: "Saved after you sign up", act: async () => {
+    if ((box.type === "password" && box !== f.password && !f.digits.includes(box)) || (box.type === "text" && newBox(box))) {
+      theme = await send({ type: "theme" });
+      const all = [...document.querySelectorAll("input")].filter((p) => visible(p) && p.form === box.form && (p === box || p.type === "password" || newBox(p)));
+      const only = all.length === 1 && box.type === "password";
+      return [{ picture: "dice", name: "Use a generated password", line: "You can save it afterwards", act: async () => {
         const g = await send({ type: "generate" });
         if (!g) return;
-        for (const p of document.querySelectorAll("input[type=password]")) {
-          if (visible(p) && p.form === box.form && !auto(p).includes("current-password")) put(p, g.password);
-        }
-      } }];
+        for (const p of all) if (p.isConnected && !auto(p).includes("current-password")) put(p, g.password);
+      } }, ...(only && !auto(box).includes("new-password") ? [{ picture: "lock", name: "Sign in instead", line: "Show the logins saved for this site", act: () => {
+        known.add(box);
+        setTimeout(() => openMenu(box));
+      } }] : [])];
     }
     if (![f.username, f.password, ...f.digits, ...f.extra].includes(box)) return [];
     const r = await send({ type: "menu", query });
     theme = r?.theme;
-    if (r?.state === "locked") return [{ name: "Unlock Cryptarch", line: "Then click the box again", act: () => send({ type: "unlock" }) }];
+    if (r?.state === "locked" || r?.state === "closed") return [{ picture: "lock", name: "Unlock Cryptarch", line: "Then click the box again", act: () => send({ type: "unlock" }) }];
     return [...await passkeys(query), ...(r?.logins ?? []).map((l) => ({
       ...l,
       login: true,
-      line: l.protected ? `${l.line} · asks for your master password` : l.line,
+      line: l.protected ? `${l.line}, asks for your master password` : l.line,
       act: async () => {
         const v = await send({ type: "pick", item: l.id, ...want(find()) });
         if (v?.error) return v.error;
@@ -284,7 +385,7 @@
     if (!wish) return [];
     const q = query.trim().toLowerCase();
     return ((await send({ type: "passkeys", wish })) ?? []).filter((k) => `${k.name} ${k.username}`.toLowerCase().includes(q)).map((k) => ({
-      login: true, name: k.username || k.name, line: `Passkey · ${k.name}`,
+      login: true, picture: "passkey", name: k.username || k.name, line: `Passkey for ${k.name}`,
       act: async () => {
         const r = await send({ type: "passkey", wish: { ...wish, pick: k.id } });
         if (!r?.passkey) return r?.error ? "Not signed in. Try again." : "That passkey is gone.";
@@ -308,6 +409,8 @@
     const choices = await choicesFor(box, query);
     // A newer keystroke or click has taken over, or the user has moved on.
     if (mine !== latest || document.activeElement !== box) return;
+    // Copies up to 0.10.0 don't stop by themselves, but close their list on this.
+    if (window.__cryptarchLate) dispatchEvent(new Event("resize"));
     if (!choices.length) return closeMenu();
     if (menu?.box !== box) {
       closeMenu();
@@ -325,10 +428,13 @@
     const buttons = choices.map((c) => {
       const b = el("button");
       b.tabIndex = -1;
-      b.append(marked("b", c.name, c.name_at), marked("small", c.line, c.line_at));
+      const line = marked("small", c.line, c.line_at);
+      const text = el("span");
+      text.append(marked("b", c.name, c.name_at), line);
+      b.append(tile(c.name, c.picture), text, el("span", "Enter", "key"));
       const go = async () => {
         const problem = await c.act();
-        if (problem) b.lastChild.textContent = problem;
+        if (problem) line.textContent = problem;
         else closeMenu();
       };
       b.addEventListener("mousedown", (e) => e.preventDefault()); // keep focus in the box
@@ -363,29 +469,39 @@
   }
 
   const isBox = (e) => e instanceof HTMLInputElement && (isText(e) || e.type === "password" || e.type === "number");
-  addEventListener("click", (e) => {
+  const on = (type, work, capture = false) => addEventListener(type, (e) => cutOff() || work(e), { capture, signal });
+  let tabbed = 0;
+  on("click", (e) => {
     if (e.isTrusted && isBox(e.target) && menu?.box !== e.target) openMenu(e.target);
   }, true);
-  addEventListener("keydown", (e) => {
+  on("keydown", (e) => {
     if (!e.isTrusted) return;
+    tabbed = e.key === "Tab" ? performance.now() : 0;
     if (menu) menu.key(e);
     else if (e.key === "ArrowDown" && isBox(e.target)) openMenu(e.target);
     if (e.key === "Enter" && isBox(e.target)) submitted(e.target.form);
   }, true);
-  addEventListener("input", (e) => {
+  // Moving on with the keyboard offers a new password as a click does.
+  on("focusin", (e) => {
+    if (e.isTrusted && performance.now() - tabbed < 500 && isBox(e.target) && newBox(e.target)) openMenu(e.target);
+  }, true);
+  on("focusout", (e) => {
+    if (menu?.box === e.target && document.hasFocus()) closeMenu();
+  }, true);
+  on("input", (e) => {
     if (!e.isTrusted || !isBox(e.target)) return;
     // Typing a name narrows the list. What is typed into any other box,
     // passwords above all, is never used as a search.
     if (e.target.type !== "password" && e.target === find().username) openMenu(e.target, e.target.value);
     else closeMenu();
   }, true);
-  addEventListener("pointerdown", (e) => {
+  on("pointerdown", (e) => {
     if (menu && e.target !== menu.host && e.target !== menu.box) closeMenu();
   }, true);
-  addEventListener("scroll", (e) => {
+  on("scroll", (e) => {
     if (menu && e.target !== menu.host) closeMenu();
   }, true);
-  addEventListener("resize", closeMenu);
+  on("resize", (e) => e.isTrusted && closeMenu());
 
   // ---- offering to save ----
 
@@ -401,7 +517,7 @@
     const first = passwords.length ? boxes.indexOf(passwords[0]) : boxes.length;
     // Two-page sign-ins often repeat the name in a hidden box on the second page.
     const texts = boxes.slice(0, first).filter((e) => (isText(e) || e.type === "hidden") && e.value && !digits.includes(e));
-    const name = texts.find((e) => auto(e).includes("username")) ?? texts.filter((e) => e.type !== "hidden").at(-1) ?? find().username;
+    const name = texts.find((e) => auto(e).includes("username")) ?? texts.findLast((e) => e.type !== "hidden" && /\b(user ?name|user ?id|login|e ?mail)\b/.test(plain(names(e).join(" ")))) ?? texts.filter((e) => e.type !== "hidden").at(-1) ?? find().username;
     const username = name?.value ?? "";
     if (!password && !(username && name === find().username)) return;
     const others = password ? boxes.slice(0, first).filter((e) => isText(e) && visible(e) && e !== name && e.value && !digits.includes(e) && !auto(e).includes("one-time-code") && !/search/i.test(words(e))) : [];
@@ -413,8 +529,8 @@
     // This covers pages that stay put.
     send({ type: "typed", username, password, extras }).then((o) => o && setTimeout(() => offer(), 1200));
   }
-  addEventListener("submit", (e) => submitted(e.target), true);
-  addEventListener("click", (e) => {
+  on("submit", (e) => submitted(e.target), true);
+  on("click", (e) => {
     const b = e.isTrusted && e.target instanceof Element && e.target.closest("button, input[type=submit], input[type=button], [role=button]");
     if (b && document.querySelector("input[type=password], input[autocomplete~=username]")) submitted(b.closest("form"));
   }, true);
@@ -441,13 +557,19 @@
         const r = await send({ type: "answer", answer });
         if (r?.error) text.textContent = r.error;
         else if (answer === "save") {
-          box.replaceChildren(el("b", "Saved in Cryptarch"));
+          head.replaceChildren(emblem(), el("b", "Saved in Cryptarch"));
+          head.style.margin = "0";
+          row.remove();
           setTimeout(done, 1500);
         } else done();
       });
       row.append(b);
     }
-    box.append(el("b", o.extra ? `Save the ${o.extra} too?` : o.update ? "Update this password?" : "Save this login?"), text, row);
+    const head = el("div", "", "top");
+    const about = el("div");
+    about.append(el("b", o.extra ? `Save the ${o.extra} too?` : o.update ? "Update this password?" : "Save this login?"), text);
+    head.append(emblem(), about);
+    box.append(head, row);
     l.root.append(box);
   }
 

@@ -82,6 +82,48 @@ switch or to add another one. The lock screen lists the other accounts too.
 - Accounts in the background don't get live updates. They catch up when you return.
 - **Sign out** removes only the account on screen from this computer.
 
+## Keeping it tidy
+
+Ctrl+click items in the list to choose several, or Shift+click for everything in between.
+Then move them to one of your folders or to the trash together.
+
+Right-click one of your own folders to rename it, move it into another, or delete it.
+Folders inside it come along when it moves. Deleting a folder keeps its items.
+
+## Files
+
+Open an item in the app and choose **Add a file** (up to 100 MB). **Save** decrypts a file
+and puts it where you choose. Files are encrypted on your computer, names included. On
+bitwarden.com they need a paid plan. The extension lists them but opens the app for them.
+
+## Backup
+
+**Back up vault** in Settings writes one file, encrypted with a password you choose. It is
+Bitwarden's password-protected export, so you can import it in Bitwarden's web vault or apps,
+on any server. Cryptarch reads it back after writing to be sure that it opens.
+
+- It holds your items and folders, and shared items if you ask for them. The trash and files
+  on items aren't in it.
+- Without its password nobody can open it, so don't keep that only in the vault.
+- An organization can turn exports off for its members. Cryptarch follows that.
+
+## Organizations' folders
+
+Shared folders (Bitwarden also calls them collections) change for everyone who uses them, so
+only what you're allowed to do is offered, and the server has the last word.
+
+- **New shared folder**: right-click the organization, or choose it under **Belongs to** in a
+  new folder. It is for you alone at first, or for the same people as the folder it is in.
+  Give others access in Bitwarden's web vault.
+- **Rename or move**: right-click the folder. Folders inside it move along. Who can use it
+  stays the same: Cryptarch reads the full list first and changes nothing if it can't.
+- **Delete folder**: you type its name to confirm. Items that are in no other folder aren't
+  deleted, but only the organization's owners and admins can reach them afterwards.
+- **Change shared folders** on an item picks which of the organization's folders it is in.
+
+Not here: giving people access, moving your own items into an organization, and changing the
+shared folders of several items at once.
+
 ## Adding things
 
 **New** adds a login, card, identity, secure note, SSH key or folder. It goes into the folder
@@ -90,14 +132,15 @@ for that folder. The **+** in the extension does the same.
 
 - Organizations' shared folders work too, if you may add items there. An item can't be moved
   to another owner afterwards.
-- A folder can go inside another one. New folders are always your own; shared ones are made
-  in Bitwarden.
+- **Vault** picks your own vault or an organization, and **Folder** where in it. An item in an
+  organization is always in one of its folders.
+- A folder can go inside another one.
 - For an SSH key, leave the key empty to make a new Ed25519 one, or paste a private key
   without a passphrase.
 
 ## Browser extension
 
-Works in Chrome, Brave, Edge and other Chromium browsers. Not Firefox yet.
+Works in Chrome, Brave, Edge and other Chromium browsers, and in Firefox 140 or newer.
 
 1. In Cryptarch, open Settings and choose **Set up** under Browser extension.
 2. In the browser, open the extensions page (`brave://extensions`,
@@ -107,13 +150,23 @@ Works in Chrome, Brave, Edge and other Chromium browsers. Not Firefox yet.
 4. Click the Cryptarch icon, choose **Connect**, and choose **Allow** in the app if
    both show the same code.
 
+In Firefox, do step 1 and then add `cryptarch-firefox.xpi`, made by
+`python tools/firefox.py` or by the build on GitHub:
+
+- To try it: open `about:debugging`, choose **This Firefox**, then **Load Temporary Add-on**.
+  It is gone after Firefox restarts.
+- To keep it: Firefox only keeps add-ons signed by Mozilla. Upload the file at
+  [addons.mozilla.org](https://addons.mozilla.org/developers/) as an unlisted add-on, which
+  is free, and install the signed file you get back.
+
 Keep the `cryptarch` and `cryptarch-bridge` programs in the same folder. If you move the
-folder, do steps 1 and 3 again. After an update, press the reload button on the
-extension's card.
+folder, do steps 1 and 3 again. After an update, the extension restarts
+itself the first time you open it. Pages that are already open get the new version too.
 
 The extension's window (Alt+Shift+F) can search, show, copy, add, edit, delete and
 fill in anything in the vault, generate passwords and check password health.
-Unlocking and settings stay in the app.
+It can also unlock Cryptarch and switch accounts, and it
+starts the app in the background when it isn't running. Settings stay in the app.
 
 On web pages:
 
@@ -128,15 +181,24 @@ On web pages:
 - One-time codes are filled in too. Few sites mark the box for them, so it goes by the words
   around it. Codes sent by text or email aren't in your vault, so those boxes are left alone.
 - After you sign in with a new or changed password, it offers to save it.
-- On sign-up forms, clicking the password box offers a generated password.
+- On forms that make an account or set a password, clicking the password box offers a generated
+  one, and nothing is filled in by itself. If it takes a sign-in for one of those, choose
+  **Sign in instead**.
 - It never submits a form. Frames from other sites, and insecure pages for logins
   saved as `https`, are never filled.
 - Filling a login on a site it isn't saved for needs a second confirmation.
 
+**Share link** on a login makes a link that works for a day and copies it. The link icon at the
+top has more options. The generator keeps a **History** of the last 50 passwords you copied or
+used on a site, encrypted, on this computer only.
+
 What the browser can reach:
 
 - An approved browser has access to the whole vault while the app is unlocked.
-  Your master password never goes there, and the extension stores no logins.
+  The extension stores no logins.
+- It can unlock the app: your master password then goes from the extension's window to the
+  app, and isn't kept in the browser. To only ever type it in the app, turn off **Let
+  connected browsers unlock Cryptarch** in Settings.
 - Items that ask for the master password again stay in the app.
 - A page can read whatever is filled into it. If you'd rather choose each time, turn
   off "Fill in logins automatically" under More.
@@ -264,7 +326,7 @@ visible custom fields, in any order. Letters can be skipped: `jsmith` finds
 - Unlocking Cryptarch itself with a passkey, Duo or single sign-on. Authenticator, email and
   YubiKey codes work.
 - Accounts that use Bitwarden's newer "v2" encryption. The app says so at sign-in.
-- Attachments, renaming and deleting folders, deleting permanently.
+- Deleting permanently, importing.
 - Replacing the key in an SSH key item. Add a new one instead.
 
 ## Build it
@@ -299,6 +361,17 @@ Organization keys use the `rsa` crate, which has a known timing issue
 (RUSTSEC-2023-0071). It matters for services that decrypt on request for
 strangers; this app only decrypts locally.
 
+## Releases
+
+GitHub tests every push on Windows and Linux and builds the programs; they are at the bottom
+of the run's page under **Actions**. To release a version, raise it in `Cargo.toml` and
+`extension/manifest.json`, commit, and push a tag with the same number:
+
+    git tag v0.10.0
+    git push origin v0.10.0
+
+The programs then wait in a draft under **Releases** until you publish it.
+
 ## Layout
 
 | File | Purpose |
@@ -311,13 +384,18 @@ strangers; this app only decrypts locally.
 | `src/palette.rs` | Colors: dark, light, or from the desktop shell |
 | `src/platform.rs` | Tray, shortcut, starting at sign-in |
 | `src/send.rs` | Shared links |
+| `src/attach.rs` | Files on items |
+| `src/backup.rs` | Encrypted backups |
+| `src/shared.rs` | Organizations' folders |
+| `src/made.rs` | Generator history |
 | `src/health.rs` | Weak, reused and leaked passwords |
 | `src/agent.rs` | SSH agent |
 | `flake.nix`, `nix/` | Nix package |
 | `linux/` | Linux installer and menu entry |
 | `src/search.rs` | Fuzzy search |
 | `src/bridge.rs`, `src/bin/cryptarch-bridge.rs` | Browser link |
-| `extension/` | Browser extension |
+| `extension/`, `tools/firefox.py` | Browser extension, and its Firefox version |
+| `.github/workflows/rust.yml` | Tests and builds on GitHub |
 | `src/push.rs` | Live updates |
 | `src/api.rs` | Server requests |
 | `src/model.rs` | Items, decrypting and encrypting them |

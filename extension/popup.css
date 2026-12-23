@@ -128,7 +128,7 @@ mark { background: none; color: var(--spark); }
 .track i { display: block; height: 100%; border-radius: 2px; background: var(--spark); will-change: transform; }
 @keyframes run { to { transform: translateX(-100%); } }
 @keyframes heat { 0%, 66% { background: var(--spark); } 100% { background: var(--alert); } }
-.after { display: flex; align-items: center; gap: 10px; margin: 0 0 10px 2px; }
+.after { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 0 10px 2px; }
 .after button { padding: 5px 11px; font-size: 13px; }
 
 /* ---- forms and the generator ---- */
@@ -165,12 +165,24 @@ label.check { display: flex; align-items: center; justify-content: space-between
 /* The dial lines up as you go to open it. */
 .hello:has(.go:is(:hover, :focus-visible)) .outer { rotate: 60deg; }
 .hello:has(.go:is(:hover, :focus-visible)) .inner { rotate: -120deg; }
+form.hello > * { flex: none; }
+form.hello .with, form.hello select { width: 100%; max-width: 290px; margin-bottom: 8px; }
+form.hello .wide { max-width: 290px; margin-top: 0; }
+form.hello .bad { margin: 0 0 8px; color: var(--alert); } form.hello .bad:empty { display: none; }
+.plain { margin-top: 10px; background: none; color: var(--muted); font-size: 13px; } .plain:hover { background: none; color: var(--text); }
+#menu .lit svg { color: var(--spark); }
+#menu button > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pin { font: 30px/1.2 var(--mono); color: var(--spark); margin: 8px 0; }
 
 #toast { position: absolute; left: 50%; bottom: 74px; translate: -50%; z-index: 2; width: max-content; max-width: 340px; margin: 0; padding: 8px 14px; border-radius: 9px; background: var(--text); color: var(--base); box-shadow: 0 6px 20px #0005; }
 #toast:empty { display: none; }
 #menu.top { bottom: auto; right: 12px; top: 54px; width: 200px; }
 #menu > p { margin: 5px 10px 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sure { padding: 9px 8px 7px; }
+.sure .acts { flex-wrap: nowrap; }
+#menu .sure button { flex: 1; justify-content: center; background: var(--raised); }
+#menu .sure button.go { background: var(--spark); }
+#menu .sure button:hover { background: var(--edge); } #menu .sure button.go:hover { background: var(--lift); }
 .twig.chosen .name { color: var(--spark); }
 #more path { stroke-width: 3; }
 body:has(#foot:not(:empty)) #toast { bottom: 132px; }

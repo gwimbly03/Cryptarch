@@ -97,6 +97,17 @@ impl SymKey {
         (iv, ct, m.finalize().into_bytes().into())
     }
 
+    /// The reverse of `encrypt_bytes`.
+    pub fn decrypt_bytes(&self, b: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        if b.first() != Some(&2) {
+            return Err(CryptoError::Unsupported);
+        }
+        if b.len() < 49 {
+            return Err(CryptoError::Malformed);
+        }
+        self.unseal(&b[1..17], &b[49..], &b[17..49])
+    }
+
     pub fn decrypt(&self, s: &str) -> Result<Zeroizing<Vec<u8>>> {
         let (ty, body) = s.split_once('.').ok_or(CryptoError::Malformed)?;
         if ty != "2" {
@@ -105,17 +116,21 @@ impl SymKey {
         let mut parts = body.split('|').map(|p| B64.decode(p).map_err(|_| CryptoError::Malformed));
         let mut next = || parts.next().ok_or(CryptoError::Malformed)?;
         let (iv, ct, tag) = (next()?, next()?, next()?);
+        self.unseal(&iv, &ct, &tag)
+    }
+
+    fn unseal(&self, iv: &[u8], ct: &[u8], tag: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         if iv.len() != 16 {
             return Err(CryptoError::Malformed);
         }
         // Authenticate before touching the ciphertext (constant-time compare).
         let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&self.mac).expect("any length");
-        m.update(&iv);
-        m.update(&ct);
-        m.verify_slice(&tag).map_err(|_| CryptoError::BadMac)?;
-        Dec::new_from_slices(&self.enc, &iv)
+        m.update(iv);
+        m.update(ct);
+        m.verify_slice(tag).map_err(|_| CryptoError::BadMac)?;
+        Dec::new_from_slices(&self.enc, iv)
             .map_err(|_| CryptoError::Malformed)?
-            .decrypt_padded_vec_mut::<Pkcs7>(&ct)
+            .decrypt_padded_vec_mut::<Pkcs7>(ct)
             .map(Zeroizing::new)
             .map_err(|_| CryptoError::Malformed)
     }
@@ -239,6 +254,11 @@ mod tests {
         ct[0] ^= 1;
         p[1] = B64.encode(ct);
         assert_eq!(k.decrypt(&format!("2.{}", p.join("|"))).unwrap_err(), CryptoError::BadMac);
+        let mut b = k.encrypt_bytes(b"a file");
+        assert_eq!(&**k.decrypt_bytes(&b).unwrap(), b"a file");
+        *b.last_mut().unwrap() ^= 1;
+        assert_eq!(k.decrypt_bytes(&b).unwrap_err(), CryptoError::BadMac);
+        assert!(k.decrypt_bytes(&[2; 20]).is_err() && k.decrypt_bytes(&[]).is_err());
         assert_eq!(k.decrypt("7.abc").unwrap_err(), CryptoError::Unsupported);
     }
 

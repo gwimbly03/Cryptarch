@@ -4,6 +4,7 @@
 use cryptarch::{bridge::{address, MAX_MESSAGE}, store::Store};
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
+use zeroize::Zeroizing;
 
 #[cfg(windows)]
 type Link = std::fs::File;
@@ -30,14 +31,15 @@ fn connect() -> io::Result<Link> {
     }
 }
 
-fn read(r: &mut impl Read) -> io::Result<Vec<u8>> {
+/// Messages can hold passwords, so they are wiped once passed on.
+fn read(r: &mut impl Read) -> io::Result<Zeroizing<Vec<u8>>> {
     let mut len = [0; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
     if len > MAX_MESSAGE {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut b = vec![0; len];
+    let mut b = Zeroizing::new(vec![0; len]);
     r.read_exact(&mut b)?;
     Ok(b)
 }
@@ -48,7 +50,7 @@ fn write(w: &mut impl Write, b: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
-fn exchange(link: &mut Option<Link>, msg: &[u8]) -> io::Result<Vec<u8>> {
+fn exchange(link: &mut Option<Link>, msg: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
     if link.is_none() {
         *link = Some(connect()?);
     }
@@ -57,10 +59,13 @@ fn exchange(link: &mut Option<Link>, msg: &[u8]) -> io::Result<Vec<u8>> {
     read(l)
 }
 
-fn launch() -> bool {
+fn launch(background: bool) -> bool {
     let Ok(me) = std::env::current_exe() else { return false };
     let app = me.with_file_name(if cfg!(windows) { "Cryptarch.exe" } else { "cryptarch" });
     let mut c = std::process::Command::new(app);
+    if background {
+        c.arg("--background");
+    }
     use std::process::Stdio;
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
@@ -88,8 +93,14 @@ fn main() {
         let reply = reply.unwrap_or_else(|_| {
             link = None;
             let m: Value = serde_json::from_slice(&msg).unwrap_or_default();
-            let started = m["cmd"] == "show" && launch();
-            json!({ "id": m["id"], "state": if started { "ok" } else { "closed" } }).to_string().into_bytes()
+            // Only when the user asks for it, so quitting the app isn't undone
+            // by the next page that loads.
+            let started = match m["cmd"].as_str() {
+                Some("show") => launch(false),
+                Some("start") => launch(true),
+                _ => false,
+            };
+            json!({ "id": m["id"], "state": if started { "ok" } else { "closed" } }).to_string().into_bytes().into()
         });
         if write(&mut stdout, &reply).is_err() {
             return;

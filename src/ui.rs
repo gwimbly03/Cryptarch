@@ -2,7 +2,7 @@
 
 use crate::{
     api::Factor,
-    agent,
+    agent, attach, backup,
     clip::Clipboard,
     engine::{self, Question, Cmd, Evt, Handle, Link, Who},
     health::Health,
@@ -125,6 +125,34 @@ enum Action {
     Edit,
     Share,
     Revisions,
+    SaveFile(usize),
+}
+
+/// What a file dialog is open for.
+enum Choosing {
+    AddTo(String),
+    Save { item: String, file: String },
+    Backup,
+}
+
+#[derive(Default)]
+struct BackupForm {
+    password: Zeroizing<String>,
+    again: Zeroizing<String>,
+    master: Zeroizing<String>,
+    shared: bool,
+    show: bool,
+    busy: bool,
+    problem: String,
+}
+
+/// What was picked in a folder's menu.
+enum Pick {
+    Add(Option<Kind>),
+    /// Make a shared folder in this organization.
+    AddShared(String),
+    Rename,
+    Delete,
 }
 /// Slot in `shown` for the main password; custom fields use their own index.
 const PASSWORD: usize = usize::MAX;
@@ -149,11 +177,24 @@ struct Editor {
     typed: Instant,
 }
 
-/// A folder being added.
+struct Placing {
+    item: String,
+    folders: HashSet<String>,
+    busy: bool,
+    problem: String,
+}
+
+/// A folder being added or renamed.
 struct FolderForm {
+    /// The folder to rename; None adds one.
+    id: Option<String>,
     name: String,
     /// The folder it goes inside.
     parent: Option<String>,
+    /// The organization it is in; None is the user's own vault.
+    org: Option<String>,
+    /// Everyone who can use the folder it goes inside can use this one too.
+    same: bool,
     busy: bool,
     problem: String,
 }
@@ -385,6 +426,28 @@ pub struct App {
     open: Option<Open>,
     editor: Option<Editor>,
     new_folder: Option<FolderForm>,
+    /// The folder to delete, once the user is sure, and its name typed as proof.
+    drop_folder: Option<String>,
+    typed_name: String,
+    /// Generated passwords used lately, and those shown in the open list.
+    made: Vec<crate::made::Made>,
+    made_open: Option<HashSet<String>>,
+    /// Organizations the user can make shared folders in.
+    orgs: Vec<crate::shared::Org>,
+    /// An item and the shared folders ticked for it.
+    placing: Option<Placing>,
+    /// Items chosen together, and where a Shift+click starts from.
+    picked: HashSet<String>,
+    anchor: Option<String>,
+    /// Where the chosen items would go; the empty text is no folder.
+    move_to: Option<String>,
+    sure: bool,
+    choosing: Option<(Choosing, mpsc::Receiver<Option<std::path::PathBuf>>)>,
+    /// The item a file is being added to, saved from or deleted from.
+    file_busy: Option<String>,
+    /// A file to delete, once the user is sure.
+    drop_file: Option<String>,
+    backup: Option<BackupForm>,
     ask: Option<(Action, Zeroizing<String>, bool)>,
     confirm_trash: bool,
     show_settings: bool,
@@ -450,6 +513,20 @@ impl App {
             open: None,
             editor: None,
             new_folder: None,
+            drop_folder: None,
+            typed_name: String::new(),
+            made: vec![],
+            made_open: None,
+            orgs: vec![],
+            placing: None,
+            picked: HashSet::new(),
+            anchor: None,
+            move_to: None,
+            sure: false,
+            choosing: None,
+            file_busy: None,
+            drop_file: None,
+            backup: None,
             ask: None,
             confirm_trash: false,
             show_settings: false,
@@ -569,6 +646,19 @@ impl App {
         pictures(|p| *p = Pictures::default());
         self.editor = None;
         self.new_folder = None;
+        self.drop_folder = None;
+        self.orgs = vec![];
+        self.made = vec![];
+        self.made_open = None;
+        self.placing = None;
+        self.picked.clear();
+        self.anchor = None;
+        self.move_to = None;
+        self.sure = false;
+        self.choosing = None;
+        self.file_busy = None;
+        self.drop_file = None;
+        self.backup = None;
         self.at_folder = None;
         self.ask = None;
         self.pairing = None;
@@ -627,6 +717,17 @@ impl App {
                     self.password = Default::default();
                     self.go(Screen::NewDevice);
                 }
+                Evt::Made(m) => self.made = m,
+                Evt::Orgs(o) => self.orgs = o,
+                Evt::Placed(Ok(())) => {
+                    self.placing = None;
+                    self.say("Shared folders changed");
+                    self.good = true;
+                }
+                Evt::Placed(Err(e)) => match &mut self.placing {
+                    Some(p) => (p.busy, p.problem) = (false, e),
+                    None => self.say(e),
+                },
                 Evt::Vault { mut items, folders } => {
                     if self.screen != Screen::Vault {
                         self.password = Default::default();
@@ -699,7 +800,8 @@ impl App {
                             }
                         }
                     }
-                    self.opened.remove("closed:");
+                    let root = self.folders.iter().find(|f| f.id == id).and_then(|f| f.org.as_ref()).map_or("", |o| &o.0);
+                    self.opened.remove(&format!("closed:{root}"));
                     self.at_folder = Some(id);
                     self.stale = true;
                     self.say("Folder added");
@@ -707,6 +809,34 @@ impl App {
                 }
                 Evt::FolderAdded(Err(e)) => match &mut self.new_folder {
                     Some(f) => (f.busy, f.problem) = (false, e),
+                    None => self.say(e),
+                },
+                Evt::FolderChanged(Ok(s)) => {
+                    self.new_folder = None;
+                    self.say(s);
+                    self.good = true;
+                }
+                Evt::FolderChanged(Err(e)) => match &mut self.new_folder {
+                    Some(f) => (f.busy, f.problem) = (false, e),
+                    None => self.say(e),
+                },
+                Evt::File(item, r) => {
+                    if self.file_busy.as_ref() == Some(&item) {
+                        self.file_busy = None;
+                    }
+                    self.good = r.is_ok();
+                    self.notice = Some((r.unwrap_or_else(|e| e), Instant::now()));
+                }
+                Evt::BackedUp(Ok(s)) => {
+                    self.backup = None;
+                    self.say(s);
+                    self.good = true;
+                }
+                Evt::BackedUp(Err(e)) => match &mut self.backup {
+                    Some(b) => {
+                        (b.busy, b.problem) = (false, e);
+                        b.master = Default::default();
+                    }
                     None => self.say(e),
                 },
                 Evt::Verified { item, ok } => {
@@ -835,6 +965,7 @@ impl App {
 
     fn select(&mut self, id: &str) {
         self.confirm_trash = false;
+        self.drop_file = None;
         self.ask = None;
         self.open = self.item(id).map(|i| {
             let detail = i.open();
@@ -876,6 +1007,11 @@ impl App {
             }
             Action::Share => {
                 self.share = Some(ShareForm::new(item.name.clone(), Some(item.id.clone()), false));
+                return;
+            }
+            Action::SaveFile(n) => {
+                let Some(a) = item.attachments().into_iter().nth(n) else { return };
+                self.choose(Choosing::Save { item: item.id.clone(), file: a.id }, attach::safe_name(&a.name));
                 return;
             }
             Action::Edit => {
@@ -920,8 +1056,11 @@ impl App {
         match what {
             Some(k) => self.new_item(k),
             None => {
-                let parent = self.at_folder.clone().filter(|id| self.folders.iter().any(|f| f.org.is_none() && f.id == *id));
-                self.new_folder = Some(FolderForm { name: String::new(), parent, busy: false, problem: String::new() });
+                let at = self.at_folder.as_ref().and_then(|id| self.folders.iter().find(|f| f.id == *id));
+                let org = at.and_then(|f| f.org.as_ref()).map(|o| o.0.clone()).filter(|o| self.orgs.iter().any(|x| x.id == *o));
+                // In an organization where the user can't add folders, it becomes their own.
+                let parent = at.filter(|f| f.org.as_ref().map(|o| &o.0) == org.as_ref()).map(|f| f.id.clone());
+                self.new_folder = Some(FolderForm { id: None, name: String::new(), parent, org, same: false, busy: false, problem: String::new() });
                 self.focus = true;
             }
         }
@@ -1054,13 +1193,17 @@ impl App {
         if egui::Popup::is_any_open(ctx) {
             return;
         }
-        if self.ask.is_some() || self.show_settings || self.pairing.is_some() || self.generator.is_some() || self.revisions.is_some() || self.share.is_some() || self.new_folder.is_some() || self.show_shares || !self.ssh_asks.is_empty() || self.passkey.is_some() {
+        if self.ask.is_some() || self.show_settings || self.pairing.is_some() || self.generator.is_some() || self.revisions.is_some() || self.share.is_some() || self.new_folder.is_some() || self.drop_folder.is_some() || self.placing.is_some() || self.backup.is_some() || self.show_shares || !self.ssh_asks.is_empty() || self.passkey.is_some() {
             if hit(Modifiers::NONE, Key::Escape) {
                 self.ask = None;
                 self.show_settings = false;
                 self.generator = None;
+                self.made_open = None;
                 self.revisions = None;
                 self.new_folder = None;
+                self.drop_folder = None;
+                self.placing = None;
+                self.backup = None;
                 if self.share.take().is_none() {
                     self.show_shares = false;
                 }
@@ -1103,6 +1246,7 @@ impl App {
             self.step(-1);
         }
         if hit(Modifiers::NONE, Key::Escape) {
+            self.picked.clear();
             self.query.clear();
             self.stale = true;
             self.focus = true;
@@ -1224,7 +1368,7 @@ impl App {
         let (mut to, mut add) = (None, false);
         let mut now = self.settings.email.clone();
         if self.accounts.iter().filter(|w| w.email == now).count() > 1 {
-            now = format!("{now} · {}", server_name(&self.settings.server));
+            now = format!("{now} · {}", engine::server_name(&self.settings.server));
         }
         egui::ComboBox::from_id_salt("account").selected_text(now).width(ui.available_width()).truncate().height(320.0).show_ui(ui, |ui| {
             for w in &self.accounts {
@@ -1358,7 +1502,7 @@ impl App {
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(base()).inner_margin(Margin::symmetric(24, 18)))
             .show(ctx, |ui| {
-                if self.editor.is_some() { self.edit(ui) } else { self.detail(ui) }
+                if self.editor.is_some() { self.edit(ui) } else if !self.picked.is_empty() { self.many(ui) } else { self.detail(ui) }
             });
         self.dialogs(ctx);
         self.toast(ctx);
@@ -1390,6 +1534,8 @@ impl App {
             }
             if tool(ui, Icon::Dice, "Password generator", muted()).clicked() {
                 self.generator = Some(self.settings.recipe.make());
+                self.made_open = None;
+                self.sure = false;
             }
             if tool(ui, Icon::Gear, "Settings", muted()).clicked() {
                 self.show_settings = true;
@@ -1510,24 +1656,50 @@ impl App {
                         let item = &self.items[i];
                         let glow = self.flash.get(&item.id).map_or(0.0, |t| 1.0 - now.duration_since(*t).as_secs_f32() / FLASH.as_secs_f32());
                         let m = if self.finder.is_empty() { Marks::default() } else { self.finder.marks(item, folder_name(&self.folders, item)) };
-                        leaf(ui, item, chosen == Some(n), glow, l.depth, &m)
+                        leaf(ui, item, if self.picked.is_empty() { chosen == Some(n) } else { self.picked.contains(&item.id) }, glow, l.depth, &m)
                     }
                     Node::Folder(f) => {
                         let f = &self.folders[f];
                         let r = twig(ui, Icon::Folder, &f.label, l, self.at_folder.as_ref() == Some(&f.id)).on_hover_text(&f.name);
-                        r.context_menu(|ui| if let Some(what) = add_menu(ui, Some(&f.label)) {
-                            add = Some((Some(f.id.clone()), what));
+                        r.context_menu(|ui| {
+                            let mut pick = add_menu(ui, Some(&f.label)).map(Pick::Add);
+                            if f.manage || f.removable {
+                                ui.separator();
+                            }
+                            if f.manage && shelf(ui, Icon::Pencil, "Rename or move", None, false).clicked() {
+                                pick = Some(Pick::Rename);
+                            }
+                            if f.removable && shelf(ui, Icon::Trash, "Delete folder", None, false).clicked() {
+                                pick = Some(Pick::Delete);
+                            }
+                            if let Some(p) = pick {
+                                ui.close();
+                                add = Some((Some(f.id.clone()), p));
+                            }
                         });
                         r
                     }
                     Node::Root(None) => {
                         let r = twig(ui, Icon::Person, "My vault", l, false);
                         r.context_menu(|ui| if let Some(what) = add_menu(ui, None) {
-                            add = Some((None, what));
+                            add = Some((None, Pick::Add(what)));
                         });
                         r
                     }
-                    Node::Root(Some(f)) => twig(ui, Icon::Org, self.folders[f].org.as_ref().map_or("", |o| &o.1), l, false),
+                    Node::Root(Some(f)) => {
+                        let o = self.folders[f].org.as_ref();
+                        let r = twig(ui, Icon::Org, o.map_or("", |o| &o.1), l, false);
+                        if let Some((id, _)) = o.filter(|o| self.orgs.iter().any(|x| x.id == o.0)) {
+                            r.context_menu(|ui| {
+                                ui.set_width(210.0);
+                                if shelf(ui, Icon::Folder, "New shared folder", None, false).clicked() {
+                                    ui.close();
+                                    add = Some((None, Pick::AddShared(id.clone())));
+                                }
+                            });
+                        }
+                        r
+                    }
                 };
                 if resp.clicked() {
                     clicked = Some(n);
@@ -1539,11 +1711,32 @@ impl App {
             ui.ctx().request_repaint();
         }
         if let Some((at, what)) = add {
-            self.at_folder = at;
-            if self.editor.is_some() {
-                return self.say("Save or cancel your changes first.");
+            self.at_folder = at.clone();
+            let f = at.and_then(|id| self.folders.iter().find(|f| f.id == id));
+            match what {
+                Pick::Add(_) if self.editor.is_some() => self.say("Save or cancel your changes first."),
+                Pick::Add(what) => self.add(what),
+                Pick::AddShared(org) => {
+                    self.new_folder = Some(FolderForm { id: None, name: String::new(), parent: None, org: Some(org), same: false, busy: false, problem: String::new() });
+                    self.focus = true;
+                }
+                Pick::Delete => {
+                    self.drop_folder = f.map(|f| f.id.clone());
+                    self.typed_name.clear();
+                    self.focus = true;
+                }
+                Pick::Rename => {
+                    let Some(f) = f else { return };
+                    let (above, name) = f.name.rsplit_once('/').unwrap_or(("", &f.name));
+                    let parent = self.folders.iter().find(|x| x.org == f.org && x.name == above).map(|x| x.id.clone());
+                    let org = f.org.as_ref().map(|o| o.0.clone());
+                    // Without a folder for the first part, all of it is the name.
+                    let name = if parent.is_some() { name } else { &f.name }.to_owned();
+                    self.new_folder = Some(FolderForm { id: Some(f.id.clone()), name, parent, org, same: false, busy: false, problem: String::new() });
+                    self.focus = true;
+                }
             }
-            return self.add(what);
+            return;
         }
         let Some(n) = clicked else { return };
         self.at_folder = match self.lines[n].node {
@@ -1554,8 +1747,11 @@ impl App {
         let key = match self.lines[n].node {
             Node::Item(i) => {
                 let id = self.items[i].id.clone();
-                self.select(&id);
-                self.cursor = Some(n);
+                let order: Vec<String> = self.lines.iter().filter_map(|l| if let Node::Item(i) = l.node { Some(self.items[i].id.clone()) } else { None }).collect();
+                if !self.pick(ui, &id, &order) {
+                    self.select(&id);
+                    self.cursor = Some(n);
+                }
                 return;
             }
             Node::Folder(f) => self.folders[f].id.clone(),
@@ -1671,7 +1867,7 @@ impl App {
         let out = area.show_rows(ui, ROW, self.visible.len(), |ui, range| {
             for n in range {
                 let i = &self.items[self.visible[n]];
-                let sel = self.open.as_ref().is_some_and(|o| o.id == i.id);
+                let sel = if self.picked.is_empty() { self.open.as_ref().is_some_and(|o| o.id == i.id) } else { self.picked.contains(&i.id) };
                 let glow = self.flash.get(&i.id).map_or(0.0, |t| 1.0 - now.duration_since(*t).as_secs_f32() / FLASH.as_secs_f32());
                 let marks = if self.filter == Filter::Health {
                     Marks { line: self.health.get(&i.id).map(Health::text), ..Default::default() }
@@ -1687,7 +1883,282 @@ impl App {
             ui.ctx().request_repaint();
         }
         if let Some(id) = clicked {
-            self.select(&id);
+            let order: Vec<String> = self.visible.iter().map(|&n| self.items[n].id.clone()).collect();
+            if !self.pick(ui, &id, &order) {
+                self.select(&id);
+            }
+        }
+    }
+
+    /// Handle a click that chooses several items. False for a plain one.
+    fn pick(&mut self, ui: &Ui, id: &str, order: &[String]) -> bool {
+        let m = ui.input(|i| i.modifiers);
+        (self.sure, self.confirm_trash) = (false, false);
+        if self.editor.is_some() || !(m.command || m.shift) {
+            self.picked.clear();
+            self.anchor = Some(id.to_owned());
+            return false;
+        }
+        // The item already open is the first of them.
+        let first = self.anchor.clone().or_else(|| self.open.as_ref().map(|o| o.id.clone())).filter(|a| order.contains(a));
+        if self.picked.is_empty() {
+            self.picked.extend(first.clone());
+        }
+        let at = |x: &str| order.iter().position(|o| o == x);
+        match (m.shift, first.as_deref().and_then(at), at(id)) {
+            (true, Some(a), Some(b)) => self.picked.extend(order[a.min(b)..=a.max(b)].iter().cloned()),
+            _ => {
+                if !self.picked.remove(id) {
+                    self.picked.insert(id.to_owned());
+                }
+                self.anchor = Some(id.to_owned());
+            }
+        }
+        true
+    }
+
+    /// What can be done with several items at once.
+    fn many(&mut self, ui: &mut Ui) {
+        self.picked.retain(|p| self.items.iter().any(|i| i.id == *p));
+        let chosen: Vec<&Item> = self.items.iter().filter(|i| self.picked.contains(&i.id)).collect();
+        let n = chosen.len();
+        let (trashed, fixed) = (chosen.iter().filter(|i| i.trashed).count(), chosen.iter().filter(|i| !i.can_edit).count());
+        let (mut go, mut trash, mut clear) = (false, false, false);
+        title(ui, &if n == 1 { "1 item selected".into() } else { format!("{n} items selected") }, "Ctrl+click adds or removes one. Shift+click selects everything in between.");
+        ui.set_max_width(420.0);
+        label(ui, "Move to");
+        ui.horizontal(|ui| {
+            let own = || self.folders.iter().filter(|f| f.org.is_none());
+            let now = match &self.move_to {
+                None => "Choose a folder",
+                Some(id) => own().find(|f| f.id == *id).map_or("No folder", |f| f.name.as_str()),
+            };
+            egui::ComboBox::from_id_salt("move").selected_text(now).width(260.0).truncate().height(360.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.move_to, Some(String::new()), "No folder");
+                for f in own() {
+                    ui.selectable_value(&mut self.move_to, Some(f.id.clone()), &f.name);
+                }
+            });
+            go = ui.add_enabled(self.move_to.is_some() && trashed == 0, accent("Move")).clicked();
+        });
+        if trashed > 0 {
+            ui.label(RichText::new("Items in the trash can't be moved. Restore them first.").color(muted()).size(12.5));
+        }
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            if self.sure {
+                trash = ui.button(RichText::new(format!("Move {} to trash?", n - fixed)).color(alert())).clicked();
+                if ui.button("Keep").clicked() {
+                    self.sure = false;
+                }
+            } else {
+                if ui.add_enabled(trashed == 0 && fixed < n, egui::Button::new("Move to trash")).clicked() {
+                    self.sure = true;
+                }
+                clear = ui.button("Clear selection").clicked();
+            }
+        });
+        if fixed > 0 && fixed < n {
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!("{fixed} of them can't be deleted, because you don't have permission.")).color(muted()).size(12.5));
+        }
+        let ids: Vec<String> = chosen.iter().map(|i| i.id.clone()).collect();
+        if go {
+            self.h.send(Cmd::Move { items: ids, folder: self.move_to.take().filter(|f| !f.is_empty()) });
+        } else if trash {
+            self.open = None;
+            self.h.send(Cmd::TrashMany(ids));
+        }
+        if go || trash || clear {
+            self.picked.clear();
+            self.sure = false;
+        }
+    }
+
+    /// Open a file dialog on its own thread; `chosen` picks up the answer.
+    fn choose(&mut self, what: Choosing, name: String) {
+        if self.choosing.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let hub = self.hub.clone();
+        let open = matches!(what, Choosing::AddTo(_));
+        let json = matches!(what, Choosing::Backup);
+        self.choosing = Some((what, rx));
+        std::thread::spawn(move || {
+            let mut d = rfd::FileDialog::new();
+            if json {
+                d = d.add_filter("Backup", &["json"]);
+            }
+            let _ = tx.send(if open { d.set_title("Choose a file to add").pick_file() } else { d.set_title("Save as").set_file_name(name).save_file() });
+            hub.send(Signal::News);
+        });
+    }
+
+    fn chosen(&mut self) {
+        let Some(path) = self.choosing.as_ref().and_then(|c| c.1.try_recv().ok()) else { return };
+        let Some((what, _)) = self.choosing.take() else { return };
+        let Some(path) = path else { return };
+        match what {
+            Choosing::AddTo(item) => {
+                self.file_busy = Some(item.clone());
+                self.h.send(Cmd::AddFile { item, path });
+            }
+            Choosing::Save { item, file } => {
+                self.file_busy = Some(item.clone());
+                self.h.send(Cmd::SaveFile { item, file, path });
+            }
+            Choosing::Backup => {
+                let Some(b) = &mut self.backup else { return };
+                (b.busy, b.problem) = (true, String::new());
+                self.h.send(Cmd::Backup { path, master: b.master.clone(), password: b.password.clone(), shared: b.shared });
+            }
+        }
+    }
+
+    fn drop_folder_dialog(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.drop_folder.clone() else { return };
+        let Some(f) = self.folders.iter().find(|f| f.id == id) else { return self.drop_folder = None };
+        let inside = |i: &&Item| if f.org.is_some() { i.collections.contains(&id) } else { i.folder.as_ref() == Some(&id) };
+        let n = self.items.iter().filter(inside).count();
+        let below = self.folders.iter().filter(|x| x.org == f.org && x.name.starts_with(&format!("{}/", f.name))).count();
+        let mut text = match (n, &f.org) {
+            (_, Some((_, name))) => {
+                let only = self.items.iter().filter(inside).filter(|i| i.collections.len() == 1).count();
+                let mut t = format!("This is a shared folder. It goes away for everyone in {name}.");
+                match only {
+                    0 => t.push_str(if n == 0 { " You see no items in it." } else { " Its items stay, because they are in other folders too." }),
+                    1 => t.push_str(&format!(" One item is only in this folder. It isn't deleted, but afterwards only {name}'s owners and admins can reach it, in the web vault.")),
+                    _ => t.push_str(&format!(" {only} items are only in this folder. They aren't deleted, but afterwards only {name}'s owners and admins can reach them, in the web vault.")),
+                }
+                if only > 0 {
+                    t.push_str(" To avoid that, first put them in another folder.");
+                }
+                t
+            }
+            (0, _) => "It's empty.".to_owned(),
+            (1, _) => "The item in it isn't deleted. It moves out of the folder.".into(),
+            _ => format!("The {n} items in it aren't deleted. They move out of the folder."),
+        };
+        if below > 0 {
+            text.push_str(&format!(" The {} inside it {}.", if below == 1 { "folder".into() } else { format!("{below} folders") }, if below == 1 { "stays" } else { "stay" }));
+        }
+        let (mut go, mut close) = (false, false);
+        let m = egui::Modal::new("drop folder".into()).frame(egui::Frame::window(&ctx.style()).inner_margin(20)).show(ctx, |ui| {
+            ui.set_width(340.0);
+            title(ui, "Delete this folder?", &f.name);
+            ui.label(text);
+            let mut sure = true;
+            if f.org.is_some() {
+                ui.add_space(8.0);
+                label(ui, &format!("Type {} to confirm", f.label));
+                let n = input(ui, TextEdit::singleline(&mut self.typed_name));
+                if std::mem::take(&mut self.focus) {
+                    n.request_focus();
+                }
+                sure = self.typed_name.trim() == f.label;
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                go = ui.add_enabled(sure, egui::Button::new(RichText::new("Delete folder").color(alert()))).clicked();
+                close = ui.button("Keep it").clicked();
+            });
+        });
+        if go {
+            self.h.send(Cmd::DeleteFolder(id));
+        }
+        if go || close || m.should_close() {
+            self.drop_folder = None;
+        }
+    }
+
+    /// Choose which of the organization's folders an item is in.
+    fn placing_dialog(&mut self, ctx: &egui::Context) {
+        let Some(p) = &mut self.placing else { return };
+        let Some(i) = self.items.iter().find(|i| i.id == p.item) else { return self.placing = None };
+        let (mut go, mut close) = (false, false);
+        let m = egui::Modal::new("placing".into()).frame(egui::Frame::window(&ctx.style()).inner_margin(20)).show(ctx, |ui| {
+            ui.set_width(360.0);
+            title(ui, "Shared folders", &i.name);
+            ui.label("Everyone who can use a ticked folder can use this item. Anyone who only had it through a folder you untick loses it.");
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 330.0).max(120.0)).show(ui, |ui| {
+                ui.set_width(352.0);
+                for f in self.folders.iter().filter(|f| f.org.as_ref().map(|o| &o.0) == i.org.as_ref()) {
+                    let mut on = p.folders.contains(&f.id);
+                    // A folder the user can only look at keeps what it has.
+                    ui.add_enabled_ui(f.writable, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_space(f.depth as f32 * 16.0);
+                            if ui.checkbox(&mut on, &f.label).on_disabled_hover_text("You can't change this folder").changed() {
+                                if on { p.folders.insert(f.id.clone()); } else { p.folders.remove(&f.id); }
+                            }
+                        });
+                    });
+                }
+            });
+            let before: HashSet<String> = i.collections.iter().cloned().collect();
+            if p.folders.is_empty() {
+                ui.label(RichText::new("Choose at least one folder.").color(muted()).size(12.5));
+            }
+            if !p.problem.is_empty() {
+                ui.label(RichText::new(&p.problem).color(alert()));
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                go = ui.add_enabled(!p.busy && !p.folders.is_empty() && p.folders != before, accent(if p.busy { "Saving…" } else { "Save" })).clicked();
+                close = ui.button("Cancel").clicked();
+            });
+        });
+        if go {
+            (p.busy, p.problem) = (true, String::new());
+            self.h.send(Cmd::Place { item: p.item.clone(), folders: p.folders.iter().cloned().collect() });
+        }
+        if close || m.should_close() {
+            self.placing = None;
+        }
+    }
+
+    fn backup_dialog(&mut self, ctx: &egui::Context) {
+        let Some(b) = &mut self.backup else { return };
+        let (mut go, mut close) = (false, false);
+        let m = egui::Modal::new("backup".into()).frame(egui::Frame::window(&ctx.style()).inner_margin(20)).show(ctx, |ui| {
+            ui.set_width(380.0);
+            title(ui, "Back up this vault", "One encrypted file. Bitwarden's apps can import it too.");
+            label(ui, "Password for the backup");
+            let first = ui.push_id("new", |ui| secret(ui, &mut b.password, &mut b.show)).inner;
+            if std::mem::take(&mut self.focus) {
+                first.request_focus();
+            }
+            label(ui, "The same password again");
+            ui.push_id("again", |ui| secret(ui, &mut b.again, &mut b.show));
+            ui.label(RichText::new("Without it the backup can't be opened, by anyone. Keep it somewhere other than this vault.").color(muted()).size(12.5));
+            ui.add_space(4.0);
+            if self.folders.iter().any(|f| f.org.is_some()) || self.items.iter().any(|i| i.org.is_some()) {
+                ui.checkbox(&mut b.shared, "Include items shared by my organizations");
+            }
+            label(ui, "Your master password");
+            ui.push_id("master", |ui| secret(ui, &mut b.master, &mut b.show));
+            if !b.problem.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(&b.problem).color(alert()));
+            }
+            ui.add_space(12.0);
+            let ready = !b.busy && self.choosing.is_none() && !b.password.is_empty() && !b.master.is_empty();
+            go = primary(ui, if b.busy { "Saving…" } else { "Choose where to save it" }, ready) && ready;
+            close = ui.button("Cancel").clicked();
+        });
+        if go {
+            b.problem = if b.password.chars().count() < backup::SHORTEST { format!("Use at least {} characters for the backup's password.", backup::SHORTEST) }
+                else if *b.password != *b.again { "The two backup passwords aren't the same.".into() }
+                else { String::new() };
+            if b.problem.is_empty() {
+                let day = &crate::model::now_iso()[..10];
+                self.choose(Choosing::Backup, format!("cryptarch-backup-{day}.json"));
+            }
+        }
+        if close || m.should_close() {
+            self.backup = None;
         }
     }
 
@@ -1695,7 +2166,7 @@ impl App {
         let r = ui.add(TextEdit::singleline(&mut self.query).hint_text("Search names, people, sites").desired_width(f32::INFINITY)
             .margin(Margin { left: 32, right: 8, top: 8, bottom: 8 }));
         draw(ui.painter(), Icon::Search, egui::pos2(r.rect.left() + 17.0, r.rect.center().y), if r.has_focus() { spark() } else { muted() });
-        if self.editor.is_none() && self.ask.is_none() && self.pairing.is_none() && self.generator.is_none() && self.revisions.is_none() && self.share.is_none() && !self.show_shares && self.ssh_asks.is_empty() && self.passkey.is_none() && !self.show_settings && std::mem::take(&mut self.focus) {
+        if self.editor.is_none() && self.ask.is_none() && self.pairing.is_none() && self.generator.is_none() && self.revisions.is_none() && self.share.is_none() && !self.show_shares && self.ssh_asks.is_empty() && self.passkey.is_none() && !self.show_settings && self.new_folder.is_none() && self.drop_folder.is_none() && self.placing.is_none() && self.backup.is_none() && std::mem::take(&mut self.focus) {
             r.request_focus();
             if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), r.id) {
                 let end = egui::text::CCursor::new(self.query.chars().count());
@@ -1751,6 +2222,9 @@ impl App {
         let mut favorite = false;
         let mut trash = false;
         let mut restore = false;
+        let mut file = None;
+        let mut add_file = false;
+        let mut place_it = false;
 
         let shared: Vec<&str> = self.folders.iter().filter(|x| item.collections.contains(&x.id)).map(|x| x.name.as_str()).collect();
         let org = self.folders.iter().filter_map(|x| x.org.as_ref()).find(|o| item.org.as_ref() == Some(&o.0));
@@ -1803,6 +2277,12 @@ impl App {
             }
             if !item.can_view {
                 ui.label(RichText::new("Your organization hides this item's password.").color(muted()));
+            }
+            if item.org.is_some() && can_edit && item.can_view && !trashed && self.folders.iter().filter(|f| f.org.as_ref().map(|o| &o.0) == item.org.as_ref()).count() > 1 {
+                if ui.button("Change shared folders").clicked() {
+                    place_it = true;
+                }
+                ui.add_space(8.0);
             }
             let d = &o.detail;
             if !d.username.is_empty() {
@@ -1877,6 +2357,42 @@ impl App {
                 });
                 ui.add_space(8.0);
             }
+            let files = item.attachments();
+            let busy = self.file_busy.as_ref() == Some(&item.id);
+            for (n, a) in files.iter().enumerate() {
+                line(ui, &format!("File, {}", attach::size(a.size)), if a.name.is_empty() { "Name can't be read" } else { &a.name }, false, |ui| {
+                    if self.drop_file.as_ref() == Some(&a.id) {
+                        if named(ui, Icon::Trash, "Delete for good?", true).clicked() {
+                            file = Some(Cmd::DeleteFile { item: item.id.clone(), file: a.id.clone() });
+                        }
+                        if named(ui, Icon::Back, "Keep", true).clicked() {
+                            self.drop_file = None;
+                        }
+                        return;
+                    }
+                    ui.add_enabled_ui(!busy && self.choosing.is_none(), |ui| {
+                        if named(ui, Icon::Open, "Save", true).on_hover_text("Decrypt this file and save it on your computer").clicked() {
+                            act = Some(Action::SaveFile(n));
+                        }
+                        if can_edit && !trashed && tool(ui, Icon::Trash, "Delete this file", muted()).clicked() {
+                            self.drop_file = Some(a.id.clone());
+                        }
+                    });
+                });
+            }
+            if can_edit && !trashed {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!busy && self.choosing.is_none(), |ui| {
+                        add_file = named(ui, Icon::Plus, "Add a file", true).on_hover_text("Up to 100 MB. On bitwarden.com this needs a paid plan.").clicked();
+                    });
+                    if busy {
+                        ui.spinner();
+                        ui.label(RichText::new("Working on the file…").color(muted()).size(12.5));
+                    }
+                });
+                ui.add_space(8.0);
+            }
             if !d.notes.is_empty() {
                 egui::Frame::new().fill(panel()).stroke(Stroke::new(1.0_f32, raised())).corner_radius(8).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1899,6 +2415,19 @@ impl App {
         }
         if let Some((w, s)) = copy {
             self.copy_plain(w, &s);
+        }
+        if let Some(c) = file {
+            self.drop_file = None;
+            self.file_busy = Some(id.clone());
+            self.h.send(c);
+        }
+        if place_it {
+            if let Some(i) = self.items.iter().find(|i| i.id == id) {
+                self.placing = Some(Placing { item: id.clone(), folders: i.collections.iter().cloned().collect(), busy: false, problem: String::new() });
+            }
+        }
+        if add_file {
+            self.choose(Choosing::AddTo(id.clone()), String::new());
         }
         if trash {
             self.confirm_trash = false;
@@ -1954,6 +2483,7 @@ impl App {
             if std::mem::take(&mut self.focus) {
                 n.request_focus();
             }
+            place_fields(ui, &self.folders, &mut e.draft);
             match e.kind {
                 Kind::Ssh if e.draft.id.is_none() => {
                     ui.add_space(4.0);
@@ -2022,38 +2552,7 @@ impl App {
             label(ui, "Notes");
             input(ui, TextEdit::multiline(&mut *e.draft.notes).desired_rows(if e.kind == Kind::Note { 10 } else { 3 }));
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let d = &mut e.draft;
-                let at = d.shared.as_ref().map(|s| &s.1).or(d.folder.as_ref()).and_then(|id| self.folders.iter().find(|x| x.id == *id));
-                let now = at.map_or("No folder".to_owned(), |x| x.org.as_ref().map_or(x.name.clone(), |o| format!("{}: {}", o.1, x.name)));
-                egui::ComboBox::from_id_salt("folder").selected_text(now).width(240.0).truncate().height(360.0).show_ui(ui, |ui| {
-                    if ui.selectable_label(d.folder.is_none() && d.shared.is_none(), "No folder").clicked() {
-                        (d.folder, d.shared) = (None, None);
-                    }
-                    let mut org = None;
-                    for x in self.folders.iter() {
-                        let Some(o) = &x.org else {
-                            if ui.selectable_label(d.folder.as_ref() == Some(&x.id), &x.name).clicked() {
-                                (d.folder, d.shared) = (Some(x.id.clone()), None);
-                            }
-                            continue;
-                        };
-                        // Items that exist already stay with their owner.
-                        if d.id.is_some() || !x.writable {
-                            continue;
-                        }
-                        if org != Some(&o.0) {
-                            org = Some(&o.0);
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(&o.1).color(muted()).size(12.5));
-                        }
-                        if ui.selectable_label(d.shared.as_ref().is_some_and(|s| s.1 == x.id), &x.name).clicked() {
-                            (d.folder, d.shared) = (None, Some((o.0.clone(), x.id.clone())));
-                        }
-                    }
-                });
-                ui.checkbox(&mut e.draft.favorite, "Favorite");
-            });
+            ui.checkbox(&mut e.draft.favorite, "Favorite");
         });
         if save {
             self.save();
@@ -2218,44 +2717,148 @@ impl App {
         let (mut close, mut make) = (false, false);
         let m = egui::Modal::new("folder".into()).frame(egui::Frame::window(&ctx.style()).inner_margin(20)).show(ctx, |ui| {
             ui.set_width(340.0);
-            ui.label(strong("New folder", 22.0));
+            ui.label(strong(match (&f.id, &f.org) { (Some(_), _) => "Rename or move folder", (_, Some(_)) => "New shared folder", _ => "New folder" }, 22.0));
             label(ui, "Name");
             let n = input(ui, TextEdit::singleline(&mut f.name));
             if std::mem::take(&mut self.focus) {
                 n.request_focus();
             }
+            let org_name = |id: &Option<String>| id.as_ref().map_or("My vault", |id| self.folders.iter().filter_map(|x| x.org.as_ref()).find(|o| o.0 == *id).map(|o| o.1.as_str())
+                .or(self.orgs.iter().find(|o| o.id == *id).map(|o| o.name.as_str())).unwrap_or("Organization")).to_owned();
+            // A folder can't change owner afterwards.
+            if f.id.is_none() && !self.orgs.is_empty() {
+                label(ui, "Belongs to");
+                let before = f.org.clone();
+                egui::ComboBox::from_id_salt("owner").selected_text(org_name(&f.org)).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+                    ui.selectable_value(&mut f.org, None, "My vault");
+                    for o in &self.orgs {
+                        ui.selectable_value(&mut f.org, Some(o.id.clone()), &o.name);
+                    }
+                });
+                if f.org != before {
+                    (f.parent, f.same) = (None, false);
+                }
+            }
             label(ui, "Inside");
-            let own = || self.folders.iter().filter(|x| x.org.is_none());
-            let now = own().find(|x| f.parent.as_ref() == Some(&x.id)).map_or("My vault", |x| x.name.as_str());
+            // A folder can't go inside itself.
+            let me = f.id.as_ref().and_then(|id| self.folders.iter().find(|x| x.id == *id)).map(|x| x.name.clone());
+            let org = f.org.clone();
+            let own = || self.folders.iter().filter(|x| x.org.as_ref().map(|o| &o.0) == org.as_ref() && me.as_ref().is_none_or(|m| x.name != *m && !x.name.starts_with(&format!("{m}/"))));
+            let top = org_name(&org);
+            let now = own().find(|x| f.parent.as_ref() == Some(&x.id)).map_or(top.as_str(), |x| x.name.as_str());
             egui::ComboBox::from_id_salt("parent").selected_text(now).width(ui.available_width()).truncate().show_ui(ui, |ui| {
-                ui.selectable_value(&mut f.parent, None, "My vault");
+                ui.selectable_value(&mut f.parent, None, &top);
                 for x in own() {
                     ui.selectable_value(&mut f.parent, Some(x.id.clone()), &x.name);
                 }
             });
+            if f.org.is_some() {
+                let parent = own().find(|x| f.parent.as_ref() == Some(&x.id));
+                f.same &= parent.is_some_and(|x| x.manage);
+                let small = |ui: &mut Ui, t: &str| ui.label(RichText::new(t).color(muted()).size(12.5));
+                if f.id.is_some() {
+                    ui.add_space(6.0);
+                    small(ui, &format!("Everyone in {top} who uses this folder sees the new name. Who can use it stays the same."));
+                } else {
+                    label(ui, "Who can use it");
+                    ui.radio_value(&mut f.same, false, "Only me for now");
+                    if let Some(x) = parent.filter(|x| x.manage) {
+                        ui.radio_value(&mut f.same, true, format!("The same people as {}", x.name));
+                    }
+                    small(ui, &format!("{top}'s owners and admins may be able to open it too. Give other people access in Bitwarden's web vault."));
+                }
+            }
             if !f.problem.is_empty() {
                 ui.add_space(4.0);
                 ui.label(RichText::new(&f.problem).color(alert()));
             }
             ui.add_space(12.0);
             let ready = !f.name.trim().is_empty() && !f.busy;
-            make = (primary(ui, if f.busy { "Adding…" } else { "Add folder" }, ready) || ui.input(|i| i.key_pressed(Key::Enter))) && ready;
+            make = (primary(ui, match (f.busy, &f.id) { (true, _) => "Saving…", (_, Some(_)) => "Save", _ => "Add folder" }, ready) || ui.input(|i| i.key_pressed(Key::Enter))) && ready;
             close = ui.button("Cancel").clicked();
         });
         if make {
             f.busy = true;
             f.problem.clear();
             let parent = self.folders.iter().find(|x| f.parent.as_ref() == Some(&x.id)).map_or(String::new(), |x| format!("{}/", x.name));
-            self.h.send(Cmd::AddFolder(format!("{parent}{}", f.name.trim())));
+            let name = format!("{parent}{}", f.name.trim());
+            self.h.send(match (&f.id, &f.org) {
+                (Some(id), _) => Cmd::RenameFolder { id: id.clone(), name },
+                (None, Some(org)) => Cmd::AddShared { org: org.clone(), name, like: f.parent.clone().filter(|_| f.same) },
+                (None, None) => Cmd::AddFolder(name),
+            });
         }
         if close || m.should_close() {
             self.new_folder = None;
         }
     }
 
+    /// Generated passwords used lately, in place of the generator.
+    fn made_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut shown) = self.made_open.take() else { return };
+        let (mut back, mut copy, mut clear) = (false, None, false);
+        let now = util::unix_now();
+        let m = egui::Modal::new("made".into()).frame(egui::Frame::window(&ctx.style()).inner_margin(20)).show(ctx, |ui| {
+            ui.set_width(460.0);
+            title(ui, "Generator history", "Passwords you copied or used on a site.");
+            if self.made.is_empty() {
+                ui.label("Nothing yet.");
+            }
+            egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 270.0).max(160.0)).show(ui, |ui| {
+                ui.set_width(452.0);
+                for m in &self.made {
+                    let open = shown.contains(&m.at);
+                    let when = util::when(&m.at, now);
+                    let about = if m.site.is_empty() { format!("Copied {when}") } else { format!("{}, {when}", m.site) };
+                    line(ui, &about, if open { &m.password } else { "••••••••••••" }, true, |ui| {
+                        if named(ui, Icon::Copy, "Copy", true).clicked() {
+                            copy = Some(m.password.clone());
+                        }
+                        if named(ui, if open { Icon::EyeOff } else { Icon::Eye }, if open { "Hide" } else { "Show" }, true).clicked() && !shown.remove(&m.at) {
+                            shown.insert(m.at.clone());
+                        }
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("The last {} are kept, encrypted, on this computer only. Signing out removes them.", crate::made::MOST)).color(muted()).size(12.5));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                back = ui.button("Back").clicked();
+                if self.made.is_empty() {
+                    return;
+                }
+                if self.sure {
+                    clear = ui.button(RichText::new("Clear all of it?").color(alert())).clicked();
+                    if ui.button("Keep").clicked() {
+                        self.sure = false;
+                    }
+                } else if ui.button("Clear history").clicked() {
+                    self.sure = true;
+                }
+            });
+        });
+        if let Some(p) = copy {
+            self.clip.copy(&p, Some(Duration::from_secs(self.settings.clear_seconds)));
+            self.say("Password copied");
+        }
+        if clear {
+            self.h.send(Cmd::ClearMade);
+        }
+        if clear || back || m.should_close() {
+            self.sure = false;
+        }
+        if !back && !m.should_close() {
+            self.made_open = Some(shown);
+        }
+    }
+
     fn generator(&mut self, ctx: &egui::Context) {
+        if self.generator.is_some() && self.made_open.is_some() {
+            return self.made_dialog(ctx);
+        }
         let Some(mut pw) = self.generator.take() else { return };
-        let (mut close, mut copy) = (false, false);
+        let (mut close, mut copy, mut old) = (false, false, false);
         let m = egui::Modal::new("generator".into()).frame(egui::Frame::window(&ctx.style()).inner_margin(20)).show(ctx, |ui| {
             ui.set_width(420.0);
             ui.label(strong("Password generator", 22.0));
@@ -2271,13 +2874,18 @@ impl App {
                 if ui.button("Another").clicked() || changed {
                     pw = self.settings.recipe.make();
                 }
+                old = ui.button("History").clicked();
                 close = ui.button("Done").clicked();
             });
             if changed {
                 self.save_settings();
             }
         });
+        if old {
+            self.made_open = Some(HashSet::new());
+        }
         if copy {
+            self.h.send(Cmd::Made(pw.clone()));
             self.clip.copy(&pw, Some(Duration::from_secs(self.settings.clear_seconds)));
             self.say("Password copied");
         }
@@ -2628,6 +3236,9 @@ impl App {
         self.share_dialog(ctx);
         self.generator(ctx);
         self.folder_dialog(ctx);
+        self.drop_folder_dialog(ctx);
+        self.placing_dialog(ctx);
+        self.backup_dialog(ctx);
         self.ssh_dialog(ctx);
         if let Some((code, _)) = self.pairing.clone() {
             let mut answer = None;
@@ -2674,7 +3285,7 @@ impl App {
             }
         }
         if self.show_settings {
-            let mut close = false;
+            let (mut close, mut backup) = (false, false);
             let before = self.settings.clone();
             let r = egui::Modal::new("settings".into()).frame(egui::Frame::window(&ctx.style()).inner_margin(20)).show(ctx, |ui| {
                 ui.set_width(400.0);
@@ -2724,13 +3335,17 @@ impl App {
                     }
                     label(ui, "Browser extension");
                     ui.horizontal(|ui| {
-                        if ui.button("Set up").on_hover_text("Lets Chrome, Brave and Edge find Cryptarch. Repeat this if you move the Cryptarch folder.").clicked() {
+                        if ui.button("Set up").on_hover_text("Lets Chrome, Brave, Edge and Firefox find Cryptarch. Repeat this if you move the Cryptarch folder.").clicked() {
                             self.h.send(Cmd::SetUpBrowsers);
                         }
                         if ui.button("Disconnect all").clicked() {
                             self.h.send(Cmd::ForgetBrowsers);
                         }
                     });
+                    ui.checkbox(&mut self.settings.browser_unlock, "Let connected browsers unlock Cryptarch")
+                        .on_hover_text("You can then type your master password in the extension. Turn this off to only ever type it here.");
+                    label(ui, "Backup");
+                    backup = ui.button("Back up vault").on_hover_text("Save an encrypted copy of everything in this account to a file.").clicked();
                     label(ui, "SSH keys");
                     ui.checkbox(&mut self.settings.ssh_agent, "Let ssh and git use the SSH keys in my vault");
                     if self.settings.ssh_agent {
@@ -2754,11 +3369,15 @@ impl App {
             if before.shortcut != s.shortcut {
                 self.desk.set_shortcut(&s.shortcut);
             }
-            if (before.lock_minutes, before.clear_seconds, before.keep_running, &before.shortcut, &before.theme, before.tree, before.ssh_agent, before.ssh_ask)
-                != (s.lock_minutes, s.clear_seconds, s.keep_running, &s.shortcut, &s.theme, s.tree, s.ssh_agent, s.ssh_ask) {
+            // All of them, so a new setting can't be forgotten here.
+            if before != *s {
                 self.save_settings();
             }
-            if close || r.should_close() {
+            if backup {
+                self.backup = Some(BackupForm::default());
+                self.focus = true;
+            }
+            if close || backup || r.should_close() {
                 self.show_settings = false;
             }
         }
@@ -2826,6 +3445,7 @@ impl App {
             }
         }
         self.events(Some(ctx));
+        self.chosen();
         match (self.now, &self.screen) {
             (Window::Quick, _) => self.quick(ctx),
             (_, Screen::Vault) => self.vault(ctx),
@@ -2908,16 +3528,11 @@ fn title(ui: &mut Ui, t: &str, sub: &str) {
     ui.label(RichText::new(sub).color(muted()));
     ui.add_space(10.0);
 }
-fn server_name(server: &str) -> &str {
-    let s = server.trim().trim_end_matches('/');
-    let s = s.split_once("://").map_or(s, |s| s.1);
-    if s.is_empty() { "bitwarden.com" } else { s }
-}
 /// An account's address, with its server and state on a second line.
 fn account_text(w: &Who) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.append(&w.email, 0.0, egui::TextFormat::simple(FontId::proportional(14.0), ink()));
-    let more = format!("\n{} · {}", server_name(&w.server), if w.unlocked { "Unlocked" } else { "Locked" });
+    let more = format!("\n{} · {}", w.server_name(), if w.unlocked { "Unlocked" } else { "Locked" });
     job.append(&more, 0.0, egui::TextFormat::simple(FontId::proportional(12.0), muted()));
     job
 }
@@ -3041,6 +3656,64 @@ fn add_menu(ui: &mut Ui, place: Option<&str>) -> Option<Option<Kind>> {
         ui.close();
     }
     pick
+}
+
+/// Whose vault an item goes in, and which folder there. Items that exist already
+/// stay with their owner, and one in an organization is always in a folder.
+fn place_fields(ui: &mut Ui, folders: &[Folder], d: &mut Draft) {
+    let mut orgs: Vec<&(String, String)> = vec![];
+    if d.id.is_none() {
+        for o in folders.iter().filter(|f| f.writable).filter_map(|f| f.org.as_ref()) {
+            if !orgs.contains(&o) {
+                orgs.push(o);
+            }
+        }
+    }
+    let owner = d.shared.as_ref().map(|s| s.0.clone());
+    let inside = |o: Option<&String>| folders.iter().filter(|f| f.org.as_ref().map(|x| &x.0) == o && (o.is_none() || f.writable)).collect::<Vec<_>>();
+    let wide = ui.available_width().min(520.0);
+    let half = (wide - 10.0) / 2.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        if !orgs.is_empty() {
+            ui.vertical(|ui| {
+                label(ui, "Vault");
+                let now = orgs.iter().find(|o| Some(&o.0) == owner.as_ref()).map_or("My vault", |o| o.1.as_str());
+                egui::ComboBox::from_id_salt("vault").selected_text(now).width(half).truncate().show_ui(ui, |ui| {
+                    if ui.selectable_label(owner.is_none(), "My vault").clicked() {
+                        d.shared = None;
+                    }
+                    for o in &orgs {
+                        if ui.selectable_label(owner.as_ref() == Some(&o.0), &o.1).clicked() && owner.as_ref() != Some(&o.0) {
+                            (d.folder, d.shared) = (None, inside(Some(&o.0)).first().map(|f| (o.0.clone(), f.id.clone())));
+                        }
+                    }
+                });
+            });
+        }
+        ui.vertical(|ui| {
+            label(ui, "Folder");
+            let owner = d.shared.as_ref().map(|s| s.0.clone());
+            let at = d.shared.as_ref().map(|s| &s.1).or(d.folder.as_ref()).cloned();
+            let now = folders.iter().find(|f| Some(&f.id) == at.as_ref()).map_or("No folder", |f| f.name.as_str());
+            egui::ComboBox::from_id_salt("folder").selected_text(now).width(if orgs.is_empty() { wide } else { half }).truncate().height(360.0).show_ui(ui, |ui| {
+                if owner.is_none() && ui.selectable_label(at.is_none(), "No folder").clicked() {
+                    d.folder = None;
+                }
+                for f in inside(owner.as_ref()) {
+                    if ui.selectable_label(at.as_ref() == Some(&f.id), &f.name).clicked() {
+                        match &owner {
+                            Some(o) => d.shared = Some((o.clone(), f.id.clone())),
+                            None => d.folder = Some(f.id.clone()),
+                        }
+                    }
+                }
+            });
+        });
+    });
+    if let Some(o) = d.shared.as_ref().and_then(|s| orgs.iter().find(|o| o.0 == s.0)) {
+        ui.label(RichText::new(format!("Everyone in {} who can use this folder will see it.", o.1)).color(muted()).size(12.5));
+    }
 }
 
 /// The form of a card or identity; short fields go two to a line.
@@ -3254,7 +3927,7 @@ fn tool(ui: &mut Ui, icon: Icon, tip: &str, color: Color32) -> egui::Response {
 }
 
 #[derive(Clone, Copy)]
-enum Icon { All, Star, Key, Card, Person, Note, Terminal, Archive, Trash, Folder, Lock, Gear, Sync, Search, Copy, Open, Pencil, Eye, EyeOff, Shield, Dice, Link, Org, Expand, Collapse, Clock, Back }
+enum Icon { Plus, All, Star, Key, Card, Person, Note, Terminal, Archive, Trash, Folder, Lock, Gear, Sync, Search, Copy, Open, Pencil, Eye, EyeOff, Shield, Dice, Link, Org, Expand, Collapse, Clock, Back }
 
 /// Icons are drawn as strokes on a 16-point grid, so they stay sharp at any scale.
 fn draw(p: &egui::Painter, icon: Icon, c: egui::Pos2, color: Color32) {
@@ -3266,6 +3939,7 @@ fn draw(p: &egui::Painter, icon: Icon, c: egui::Pos2, color: Color32) {
         p.line((0..=14).map(|n| { let a = (from + (to - from) * n as f32 / 14.0).to_radians(); at(x + r * a.cos(), y + r * a.sin()) }).collect(), s);
     };
     match icon {
+        Icon::Plus => { path(&[(8.0, 3.0), (8.0, 13.0)]); path(&[(3.0, 8.0), (13.0, 8.0)]); }
         Icon::All => for (x, y) in [(2.0, 2.0), (9.0, 2.0), (2.0, 9.0), (9.0, 9.0)] { rect(x, y, x + 5.0, y + 5.0) },
         Icon::Star => path(&(0..=10).map(|n| {
             let a = (n as f32 * 36.0 - 90.0).to_radians();
@@ -3453,7 +4127,7 @@ mod tests {
             Item::from_raw(json!({"id": n, "type": 1, "name": k.encrypt(n.as_bytes()), "folderId": folder, "collectionIds": shared,
                 "organizationId": in_org.then_some("o"), "login": {}}), &keys).unwrap()
         };
-        let folder = |id: &str, name: &str, o: bool| Folder { id: id.into(), name: name.into(), org: o.then(|| ("o".into(), "Acme".into())), depth: 0, label: String::new(), writable: true };
+        let folder = |id: &str, name: &str, o: bool| Folder { id: id.into(), name: name.into(), org: o.then(|| ("o".into(), "Acme".into())), depth: 0, label: String::new(), writable: true, manage: true, removable: true };
         let folders = arrange(vec![folder("w", "Work", false), folder("wd", "Work/DB", false), folder("e", "Empty", false), folder("c", "Clients", true), folder("ch", "Clients/Harbour", true)]);
         let items = vec![item("a", Some("w"), &[], false), item("b", Some("wd"), &[], false), item("loose", None, &[], false),
             item("both", None, &["c", "ch"], true), item("stray", None, &["unknown"], true)];
@@ -3474,7 +4148,7 @@ mod tests {
         let k = SymKey::generate();
         let keys = Keys { orgs: [("o".to_string(), k.clone())].into(), user: SymKey::generate() };
         let folders = arrange((0..400).map(|n| Folder { id: format!("c{n}"), name: if n % 5 == 0 { format!("Client {n}") } else { format!("Client {}/Site {n}", n - n % 5) },
-            org: Some(("o".into(), "Acme".into())), depth: 0, label: String::new(), writable: true }).collect());
+            org: Some(("o".into(), "Acme".into())), depth: 0, label: String::new(), writable: true, manage: true, removable: true }).collect());
         let items: Vec<Item> = (0..3000).map(|n| Item::from_raw(json!({"id": format!("i{n}"), "type": 1, "name": k.encrypt(format!("Login {n}").as_bytes()),
             "organizationId": "o", "collectionIds": [format!("c{}", n % 400)], "login": {}}), &keys).unwrap()).collect();
         let all: Vec<usize> = (0..items.len()).collect();

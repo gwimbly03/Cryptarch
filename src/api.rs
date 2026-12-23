@@ -260,6 +260,29 @@ impl Api {
         if r.status() == StatusCode::CREATED { Ok(()) } else { Err(ApiError::Offline) }
     }
 
+    /// Fetch an encrypted file from the address the server gave. It can be another
+    /// company's storage, so it gets no token or account details.
+    pub async fn download(&self, url: &str) -> Result<Vec<u8>> {
+        let refused = || ApiError::Server("The server gave an unexpected download address.".into());
+        let url = reqwest::Url::parse(url).map_err(|_| refused())?;
+        let ours = reqwest::Url::parse(&self.urls.api).is_ok_and(|a| a.origin() == url.origin());
+        if url.scheme() != "https" && !ours {
+            return Err(refused());
+        }
+        let mut r = reqwest::Client::new().get(url).timeout(UPLOAD_TIME).send().await?;
+        if !r.status().is_success() {
+            return Err(if r.status() == StatusCode::NOT_FOUND { ApiError::NotFound } else { ApiError::Offline });
+        }
+        let mut all = vec![];
+        while let Some(part) = r.chunk().await? {
+            if all.len() + part.len() > 600 * 1024 * 1024 {
+                return Err(ApiError::Server("That file is too big.".into()));
+            }
+            all.extend_from_slice(&part);
+        }
+        Ok(all)
+    }
+
     pub async fn send_email_code(&self, email: &str, hash: &str, device_id: &str, token: Option<&str>) -> Result<()> {
         let r = self.http.post(format!("{}/two-factor/send-email-login", self.urls.api))
             .json(&json!({ "email": email, "masterPasswordHash": hash, "deviceIdentifier": device_id,

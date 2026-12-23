@@ -762,3 +762,283 @@ async fn adds_every_kind_and_folders() {
     assert!(b.ask(json!({"cmd": "edit", "draft": {"kind": "note", "name": "x", "shared": "nope"}}))["error"].is_string());
     assert!(b.ask(json!({"cmd": "edit", "draft": {"kind": "ssh", "name": "x", "special": [["privateKey", "junk"]]}}))["error"].is_string());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_browser_can_unlock_and_switch() {
+    use serde_json::json;
+    let (a, c) = (Mock::start(0, None, true).await, Mock::start(0, None, true).await);
+    let d = dir();
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    sign_in(&h, &a, PASSWORD);
+    settle(&h);
+    let mut b = Browser::new(&d);
+    let unlock = |pw: &str| json!({"cmd": "unlock", "password": pw, "by_hand": true});
+
+    // A browser that isn't approved learns nothing and can't try passwords.
+    h.send(Cmd::Lock);
+    locked(&h);
+    assert_eq!(b.ask(unlock(PASSWORD)), json!({"id": 7, "state": "locked"}));
+    assert_eq!(b.ask(json!({"cmd": "status"})), json!({"id": 7, "state": "locked"}));
+    h.send(Cmd::Unlock(secret(PASSWORD)));
+    vault(&h);
+    b.ask(json!({"cmd": "pair"}));
+    let print = wait(&h, "pair", |e| if let Evt::Pair { print, .. } = e { Some(print) } else { None });
+    h.send(Cmd::Pair { print, allow: true });
+    wait(&h, "paired", |e| matches!(e, Evt::Info(_)).then_some(()));
+
+    // Approved, it can, with the right password.
+    b.ask(json!({"cmd": "lock"}));
+    let s = b.ask(json!({"cmd": "status"}));
+    assert_eq!((s["unlock"].as_bool(), s["accounts"][0]["email"].as_str()), (Some(true), Some(EMAIL)));
+    let r = b.ask(unlock("nope"));
+    assert_eq!((r["state"].as_str(), r["error"].as_str()), (Some("locked"), Some("That master password isn't right.")));
+    assert_eq!(b.ask(json!({"cmd": "search"}))["state"], "locked");
+    assert_eq!(b.ask(unlock(PASSWORD))["state"], "ready");
+    assert_eq!(b.ask(json!({"cmd": "search"}))["state"], "ready");
+
+    // Switching to a locked account and back.
+    h.send(Cmd::AddAccount);
+    let (ia, ic) = (account_id(&a.url(), EMAIL), account_id(&c.url(), EMAIL));
+    // Locking from the browser also reaches an account in the background.
+    wait(&h, "adding", |e| matches!(e, Evt::AddAccount).then_some(()));
+    b.ask(json!({"cmd": "lock"}));
+    assert!(accounts(&h, "locked behind").0.iter().all(|w| !w.unlocked));
+    sign_in(&h, &c, PASSWORD);
+    wait(&h, "second account", |e| matches!(e, Evt::Accounts { at: Some(at), .. } if at == ic).then_some(()));
+    b.ask(json!({"cmd": "lock"}));
+    let s = b.ask(json!({"cmd": "switch", "item": ia}));
+    assert_eq!((s["state"].as_str(), s["account"].as_str(), s["accounts"].as_array().unwrap().len()), (Some("locked"), Some(ia.as_str()), 2));
+    assert_eq!(b.ask(unlock(PASSWORD))["state"], "ready");
+    assert_eq!(b.ask(json!({"cmd": "status"}))["account"], ia.as_str());
+    assert_eq!(b.ask(json!({"cmd": "switch", "item": ic}))["state"], "locked");
+    assert_eq!(b.ask(json!({"cmd": "switch", "item": ia}))["state"], "ready");
+
+    // Unless the setting is off.
+    h.send(Cmd::Settings(Settings { browser_unlock: false, ..Store::at(d.clone()).settings() }));
+    b.ask(json!({"cmd": "lock"}));
+    let s = b.ask(json!({"cmd": "status"}));
+    assert!(s["unlock"].is_null() && s["accounts"].is_null());
+    assert_eq!(b.ask(unlock(PASSWORD))["state"], "locked");
+    assert_eq!(b.ask(json!({"cmd": "status"}))["state"], "locked");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn folders_can_be_renamed_and_items_moved_together() {
+    let m = Mock::start(0, None, true).await;
+    for n in ["One", "Two", "Three"] {
+        m.put(m.login(n, "sam", "pw", "https://x.example"), None);
+    }
+    let h = engine::start(Store::at(dir()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    let ids: Vec<String> = settle(&h).iter().map(|i| i.id.clone()).collect();
+    let changed = |h: &Handle| wait(h, "folder", |e| if let Evt::FolderChanged(r) = e { Some(r) } else { None });
+    let seen = |h: &Handle, what: &str, f: &dyn Fn(&[Item], &[cryptarch::model::Folder]) -> bool| {
+        wait(h, what, |e| if let Evt::Vault { items, folders } = e { f(&items, &folders).then_some(()) } else { None })
+    };
+
+    h.send(Cmd::AddFolder("Work/Servers".into()));
+    let inner = wait(&h, "added", |e| if let Evt::FolderAdded(r) = e { Some(r.unwrap()) } else { None });
+    h.send(Cmd::Move { items: ids[..2].to_vec(), folder: Some(inner.clone()) });
+    seen(&h, "moved", &|i, _| i.iter().filter(|i| i.folder.as_ref() == Some(&inner)).count() == 2);
+
+    // What is inside a folder follows it.
+    h.send(Cmd::RenameFolder { id: "f1".into(), name: "Office".into() });
+    seen(&h, "renamed", &|_, f| f.iter().any(|f| f.id == inner && f.name == "Office/Servers") && f.iter().any(|f| f.id == "f1" && f.name == "Office"));
+    assert!(changed(&h).is_ok());
+    for (name, why) in [("home", "taken"), ("Office/Deeper", "inside itself"), (" / ", "empty")] {
+        h.send(Cmd::RenameFolder { id: "f1".into(), name: name.into() });
+        assert!(changed(&h).is_err(), "{why}");
+    }
+    let stored = serde_json::json!(*m.folders.lock().unwrap()).to_string();
+    assert!(!stored.contains("Office") && !stored.contains("Servers"));
+
+    // Deleting a folder keeps its items.
+    h.send(Cmd::DeleteFolder(inner.clone()));
+    seen(&h, "deleted", &|i, f| i.len() == 3 && i.iter().all(|i| i.folder.is_none()) && !f.iter().any(|f| f.id == inner));
+    h.send(Cmd::TrashMany(ids.clone()));
+    seen(&h, "trashed", &|i, _| i.iter().all(|i| i.trashed));
+    assert!(m.ciphers.lock().unwrap().values().all(|c| c["deletedDate"].is_string()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_folders_change_without_touching_who_can_use_them() {
+    let m = Mock::start(0, None, true).await;
+    m.collections.lock().unwrap().iter_mut().filter(|c| c["id"] == "c4").for_each(|c| c["readOnly"] = serde_json::json!(true));
+    m.put(m.shared_login("Printer", "admin", "pw", "c1"), None);
+    m.put(m.shared_login("Router", "admin", "pw", "c2"), None);
+    let h = engine::start(Store::at(dir()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    let items = settle(&h);
+    h.send(Cmd::Refresh);
+    let orgs = wait(&h, "orgs", |e| if let Evt::Orgs(o) = e { Some(o) } else { None });
+    assert_eq!(orgs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Northquay"]);
+    let printer = items.iter().find(|i| i.name == "Printer").unwrap().id.clone();
+    let get = |id: &str| m.collections.lock().unwrap().iter().find(|c| c["id"] == id).cloned();
+    let who = |c: &serde_json::Value| (c["users"].clone(), c["groups"].clone(), c["externalId"].clone());
+    let name = |c: &serde_json::Value| m.org_key.decrypt_str(c["name"].as_str().unwrap()).unwrap().to_string();
+    let changed = |h: &Handle| wait(h, "folder", |e| if let Evt::FolderChanged(r) = e { Some(r) } else { None });
+    let added = |h: &Handle| wait(h, "added", |e| if let Evt::FolderAdded(r) = e { Some(r) } else { None });
+    let before = ["c1", "c2", "c3"].map(|c| who(&get(c).unwrap()));
+
+    // Renaming takes the folders inside along, and leaves everyone's access as it was.
+    h.send(Cmd::RenameFolder { id: "c1".into(), name: "Customers".into() });
+    changed(&h).unwrap();
+    assert_eq!(["c1", "c2", "c3"].map(|c| name(&get(c).unwrap())), ["Customers", "Customers/Harbour", "Customers/Harbour/Email"]);
+    assert_eq!(["c1", "c2", "c3"].map(|c| who(&get(c).unwrap())), before);
+
+    // When the server won't say who has access, nothing is sent.
+    *m.coy.lock().unwrap() = true;
+    h.send(Cmd::RenameFolder { id: "c1".into(), name: "Clients".into() });
+    assert!(changed(&h).unwrap_err().contains("shut them out"));
+    h.send(Cmd::AddShared { org: "o1".into(), name: "Customers/New".into(), like: Some("c1".into()) });
+    assert!(added(&h).is_err());
+    *m.coy.lock().unwrap() = false;
+    assert_eq!(name(&get("c1").unwrap()), "Customers");
+    // Nor for a folder the user can't manage, or a name that is taken.
+    for (id, to) in [("c4", "Private"), ("c1", "internal"), ("c1", "Customers/Harbour/Deep")] {
+        h.send(Cmd::RenameFolder { id: id.into(), name: to.into() });
+        assert!(changed(&h).is_err());
+    }
+    h.send(Cmd::DeleteFolder("c4".into()));
+    assert!(changed(&h).is_err() && get("c4").is_some());
+
+    // A new one is for the user alone, unless it follows the folder it is in.
+    h.send(Cmd::AddShared { org: "o1".into(), name: "Audit".into(), like: None });
+    let own = get(&added(&h).unwrap()).unwrap();
+    assert_eq!((own["users"].as_array().unwrap().len(), own["users"][0]["id"].as_str(), own["groups"].as_array().unwrap().len()), (1, Some("m-sam"), 0));
+    h.send(Cmd::AddShared { org: "o1".into(), name: "Customers/Docks".into(), like: Some("c1".into()) });
+    let id = added(&h).unwrap();
+    let docks = get(&id).unwrap();
+    let ids = |c: &serde_json::Value| c["users"].as_array().unwrap().iter().map(|u| (u["id"].as_str().unwrap().to_owned(), u["manage"] == true)).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!((ids(&docks), &docks["groups"], name(&docks)), (ids(&get("c1").unwrap()), &get("c1").unwrap()["groups"], "Customers/Docks".into()));
+
+    // Items move between them, but never out of all of them.
+    let placed = |h: &Handle| wait(h, "placed", |e| if let Evt::Placed(r) = e { Some(r) } else { None });
+    h.send(Cmd::Place { item: printer.clone(), folders: vec![id.clone(), "c1".into()] });
+    placed(&h).unwrap();
+    assert_eq!(m.ciphers.lock().unwrap()[&printer]["collectionIds"].as_array().unwrap().len(), 2);
+    for folders in [vec![], vec!["c4".to_owned()], vec!["f1".to_owned()]] {
+        h.send(Cmd::Place { item: printer.clone(), folders });
+        assert!(placed(&h).is_err());
+    }
+
+    // Deleting one keeps items that are elsewhere too.
+    h.send(Cmd::DeleteFolder("c1".into()));
+    changed(&h).unwrap();
+    let now = settle_vault(&h);
+    assert_eq!(now.iter().find(|i| i.id == printer).unwrap().collections, [id]);
+    assert_eq!(now.len(), 2);
+}
+
+/// The vault once it stops changing.
+fn settle_vault(h: &Handle) -> Vec<Item> {
+    let mut last = vault(h);
+    while let Ok(e) = h.rx.recv_timeout(Duration::from_secs(1)) {
+        if let Evt::Vault { items, .. } = e { last = items }
+    }
+    last
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_are_added_saved_and_deleted() {
+    let m = Mock::start(0, None, true).await;
+    let id = m.put(m.login("Boiler", "sam", "pw", "https://x.example"), None)["id"].as_str().unwrap().to_owned();
+    let d = dir();
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    settle(&h);
+    let done = |h: &Handle| wait(h, "file", |e| if let Evt::File(_, r) = e { Some(r) } else { None });
+    let up = |h: &Handle| *wait(h, "item", |e| if let Evt::Upsert { item, .. } = e { Some(item) } else { None });
+    // Bytes that aren't text, with the server's own separators among them.
+    let data: Vec<u8> = (0..70_000u32).map(|n| (n * 31 % 251) as u8).chain(*b"\r\n\r\n--x\r\n").collect();
+    let (from, to) = (d.join("Manual (v2).pdf"), d.join("saved.pdf"));
+    std::fs::write(&from, &data).unwrap();
+    h.send(Cmd::AddFile { item: id.clone(), path: from });
+    let item = up(&h);
+    assert!(done(&h).is_ok());
+    let a = item.attachments();
+    assert_eq!((a.len(), a[0].name.as_str(), a[0].size > data.len() as u64), (1, "Manual (v2).pdf", true));
+    let sent = m.upload.lock().unwrap().clone();
+    assert!(!sent.windows(64).any(|w| w == &data[1000..1064]) && !String::from_utf8_lossy(&sent).contains("Manual"), "only ciphertext is sent");
+
+    h.send(Cmd::SaveFile { item: id.clone(), file: a[0].id.clone(), path: to.clone() });
+    done(&h).unwrap();
+    assert!(std::fs::read(&to).unwrap() == data);
+
+    // Editing the item afterwards doesn't lose the file.
+    h.send(Cmd::Save(Draft { username: "dana".into(), ..item.draft() }));
+    up(&h);
+    h.send(Cmd::DeleteFile { item: id.clone(), file: a[0].id.clone() });
+    done(&h).unwrap();
+    assert!(m.ciphers.lock().unwrap()[&id]["attachments"].is_null());
+    h.send(Cmd::SaveFile { item: id, file: "file1".into(), path: to });
+    assert!(done(&h).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backups_open_anywhere_bitwarden_does() {
+    use serde_json::json;
+    let m = Mock::start(0, None, true).await;
+    let mut c = m.login("Greenhouse", "sam", "tomato-Vine-9", "https://g.example");
+    c["folderId"] = json!("f1");
+    c["login"]["totp"] = json!(m.user.encrypt(b"GEZDGNBVGY3TQOJQ"));
+    c["fields"] = json!([{"type": 1, "name": m.user.encrypt(b"Pin"), "value": m.user.encrypt(b"4471")}]);
+    m.put(c, None);
+    m.put(m.shared_login("Harbour", "office", "gull-88", "c1"), None);
+    let mut t = m.login("Thrown out", "x", "y", "https://t.example");
+    t["deletedDate"] = json!("2026-01-01T00:00:00Z");
+    m.put(t, None);
+    let d = dir();
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    settle(&h);
+    let at = d.join("backup.json");
+    let pw = "a password for the backup";
+    let go = |master: &str, password: &str, shared: bool| {
+        h.send(Cmd::Backup { path: at.clone(), master: secret(master), password: secret(password), shared });
+        wait(&h, "backup", |e| if let Evt::BackedUp(r) = e { Some(r) } else { None })
+    };
+    assert!(go("nope", pw, false).unwrap_err().contains("master password") && go(PASSWORD, "short", false).is_err());
+    assert!(!at.exists());
+    assert!(go(PASSWORD, pw, false).unwrap().contains("1 item."));
+    let text = std::fs::read_to_string(&at).unwrap();
+    assert!(!text.contains("Greenhouse") && !text.contains("tomato"));
+    assert!(cryptarch::backup::open(&text, "another password").is_err());
+    let v = cryptarch::backup::open(&text, pw).unwrap();
+    let i = &v["items"][0];
+    assert_eq!((v["encrypted"].as_bool(), v["items"].as_array().unwrap().len(), i["type"].as_i64()), (Some(false), 1, Some(1)));
+    assert_eq!([&i["name"], &i["folderId"], &i["login"]["password"], &i["login"]["totp"], &i["login"]["uris"][0]["uri"], &i["fields"][0]["value"]],
+        [&json!("Greenhouse"), &json!("f1"), &json!("tomato-Vine-9"), &json!("GEZDGNBVGY3TQOJQ"), &json!("https://g.example"), &json!("4471")]);
+    assert!(v["folders"].as_array().unwrap().iter().any(|f| f["id"] == "f1" && f["name"] == "Work"));
+    assert!(go(PASSWORD, pw, true).unwrap().contains("2 items"));
+
+    // The same file, opened by code that shares nothing with this program.
+    let Ok(out) = std::process::Command::new("node").arg("tests/open_backup.mjs").arg(&at).arg(pw).output() else { return };
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(v["items"].as_array().unwrap().iter().filter(|i| i["login"]["password"] == "gull-88" && i["organizationId"].is_null()).count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn generated_passwords_are_remembered_encrypted() {
+    let m = Mock::start(0, None, true).await;
+    let d = dir();
+    // The list also comes along with every sync, so wait for the one that fits.
+    let made = |h: &Handle, want: &[&str]| wait(h, "history", |e| if let Evt::Made(m) = e { m.iter().map(|m| m.password.as_str()).eq(want.iter().copied()).then_some(()) } else { None });
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    settle(&h);
+    h.send(Cmd::Made(secret("first-Try-1")));
+    h.send(Cmd::Made(secret("second-Try-2")));
+    made(&h, &["second-Try-2", "first-Try-1"]);
+    let file = home(&d, &m).join("generated.json");
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("Try"));
+    drop(h);
+
+    // Still there after a restart, once unlocked.
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    h.send(Cmd::Unlock(secret(PASSWORD)));
+    made(&h, &["second-Try-2", "first-Try-1"]);
+    h.send(Cmd::ClearMade);
+    made(&h, &[]);
+    assert!(!file.exists());
+}

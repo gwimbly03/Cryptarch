@@ -54,15 +54,28 @@ impl Engine {
         match r.cmd.as_str() {
             "show" => { self.emit(Evt::Show); return json!({ "state": "ok" }) }
             "quick" => { self.emit(Evt::Quick); return json!({ "state": "ok" }) }
-            "ping" => return json!({ "state": "ok" }),
+            "ping" | "start" => return json!({ "state": "ok" }),
             _ => {}
         }
         let print = browser_print(&r.token);
         if r.cmd.starts_with("passkey") {
             return self.passkey_command(r);
         }
-        let Some(s) = &self.session else { return json!({ "state": "locked" }) };
-        if r.token.len() < 32 || !self.settings.browsers.contains(&print) {
+        let approved = r.token.len() >= 32 && self.settings.browsers.contains(&print);
+        match r.cmd.as_str() {
+            "switch" if approved => self.on_cmd(Cmd::Switch(r.item.clone())),
+            // Also while the account on screen is locked: others may not be.
+            "lock" if approved => {
+                self.lock();
+                return json!({ "state": "locked" });
+            }
+            _ => {}
+        }
+        if self.session.is_none() {
+            return self.while_locked(r, approved, reply);
+        }
+        let Some(s) = &self.session else { return Value::Null };
+        if !approved {
             let code = code(&print);
             if r.cmd == "pair" && r.token.len() >= 32 {
                 self.emit(Evt::Pair { code: code.clone(), print });
@@ -80,7 +93,7 @@ impl Engine {
         let item = s.items.get(&r.item);
 
         match r.cmd.as_str() {
-            "status" => json!({ "state": "ready", "account": self.at, "theme": crate::palette::for_browser(&self.settings.theme), "version": s.version, "here": here.len(), "live": s.live }),
+            "status" => json!({ "state": "ready", "account": self.at, "accounts": self.accounts_for_browser(), "theme": crate::palette::for_browser(&self.settings.theme), "version": s.version, "here": here.len(), "live": s.live }),
             "logins" => {
                 let logins: Vec<Value> = here.iter()
                     .map(|i| json!({ "id": i.id, "name": i.name, "username": i.subtitle, "protected": i.reprompt })).collect();
@@ -232,6 +245,7 @@ impl Engine {
                     "passkeys": i.passkeys().iter().map(|p| json!({ "site": p.rp, "user": p.user_name, "created": p.created })).collect::<Vec<_>>(),
                     "history": i.history().iter().map(|h| json!({ "password": h.0.as_str(), "date": h.1 })).collect::<Vec<_>>(),
                     "created": created, "changed": changed, "password_changed": password_changed,
+                    "files": i.attachments().iter().map(|a| json!({ "name": a.name, "size": crate::attach::size(a.size) })).collect::<Vec<_>>(),
                     "custom": i.custom(), "special": i.special(), "folder": i.folder, "collections": i.collections, "favorite": i.favorite, "trashed": i.trashed, "can_edit": i.can_edit, "here": fits(i),
                     "problem": i.broken.as_ref().map(|e| e.to_string()),
                     "health": s.health.get(&i.id).filter(|h| h.urgency() > 0).map(Health::text),
@@ -295,7 +309,7 @@ impl Engine {
                 if r.cmd == "trash" { self.trash(r.item.clone()) } else { self.restore(r.item.clone()) }
                 ready()
             }
-            "generate" => {
+            "generate" | "generate_here" => {
                 if let Some(new) = r.recipe.clone() {
                     // Keep numbers from the browser within what the app offers.
                     let mut new = new;
@@ -311,14 +325,28 @@ impl Engine {
                 let made = recipe.make();
                 let out = json!({ "state": "ready", "password": made.as_str(), "bits": recipe.bits().round(), "recipe": recipe });
                 if let Some(s) = &mut self.session {
-                    s.generated = made;
+                    s.generated = made.clone();
+                }
+                // Put straight into a page, where it could get lost.
+                if r.cmd == "generate_here" {
+                    let site = reqwest::Url::parse(&r.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+                    self.note_made(&made, &site);
                 }
                 out
             }
             "copy_generated" => {
-                self.emit(Evt::Copy { what: "Password".into(), text: s.generated.clone(), secret: true });
+                let text = s.generated.clone();
+                self.note_made(&text, "");
+                self.emit(Evt::Copy { what: "Password".into(), text, secret: true });
                 ready()
             }
+            "made" => json!({ "state": "ready", "made": s.made.iter().map(|m| json!({ "id": m.at, "password": m.password.as_str(), "site": m.site, "when": crate::util::when(&m.at, unix_now()) })).collect::<Vec<_>>() }),
+            "copy_made" => {
+                let Some(m) = s.made.iter().find(|m| m.at == r.item) else { return refuse("That password is gone from the history.") };
+                self.emit(Evt::Copy { what: "Password".into(), text: m.password.clone(), secret: true });
+                ready()
+            }
+            "clear_made" => { self.clear_made(); ready() }
             "shares" => {
                 let now = unix_now() as i64;
                 let all: Vec<Value> = self.shares().iter()
@@ -349,10 +377,38 @@ impl Engine {
             "share_file" => { self.emit(Evt::ShareFile); ready() }
             "leaks" => { self.check_leaks(); ready() }
             "sync" => { self.sync(); ready() }
-            "lock" => { self.lock(); json!({ "state": "locked" }) }
             "show_item" => { self.emit(Evt::ShowItem(r.item.clone())); ready() }
             _ => ready(),
         }
+    }
+
+    /// An approved browser may see which accounts there are, and unlock them.
+    fn while_locked(&mut self, r: &Request, approved: bool, reply: &mut Option<Reply>) -> Value {
+        let mut out = json!({ "state": "locked", "theme": crate::palette::for_browser(&self.settings.theme) });
+        if !approved {
+            return json!({ "state": "locked" });
+        }
+        if self.at.is_none() || !self.settings.browser_unlock {
+            return out;
+        }
+        if r.cmd == "unlock" {
+            if r.password.is_empty() || !r.by_hand {
+                out["error"] = json!("Type your master password.");
+            } else if self.unlocking == self.epoch {
+                out["error"] = json!("Still checking the last one.");
+            } else {
+                self.unlock(r.password.clone(), reply.take());
+            }
+            return out;
+        }
+        out["unlock"] = json!(true);
+        out["account"] = json!(self.at);
+        out["accounts"] = self.accounts_for_browser();
+        out
+    }
+
+    fn accounts_for_browser(&self) -> Value {
+        self.who().iter().map(|w| json!({ "id": w.id, "email": w.email, "server": w.server_name(), "unlocked": w.unlocked })).collect()
     }
 
     /// Whether an item belongs in one of the extension's lists.

@@ -1,7 +1,13 @@
 // Talks to the desktop app. Logins pass through here on their way to a page
 // and are never stored.
 const HOST = "com.cryptarch.bridge";
-chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+// Keeps what is stored away from the scripts that run in pages. Firefox can't do
+// that, so there the token goes where only this script can read it.
+const walled = !!chrome.storage.local.setAccessLevel;
+if (walled) chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
+const vault = walled
+  ? { get: async () => (await chrome.storage.local.get("token")).token, set: (token) => chrome.storage.local.set({ token }) }
+  : { get: async () => localStorage.getItem("token"), set: async (token) => localStorage.setItem("token", token) };
 
 let port = null;
 let next = 1;
@@ -26,11 +32,11 @@ function connect() {
 let tokenPromise = null;
 function token() {
   tokenPromise ??= (async () => {
-    const { token } = await chrome.storage.local.get("token");
-    if (token) return token;
+    const old = await vault.get();
+    if (old) return old;
     const bytes = crypto.getRandomValues(new Uint8Array(32));
     const fresh = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-    await chrome.storage.local.set({ token: fresh });
+    await vault.set(fresh);
     return fresh;
   })();
   return tokenPromise;
@@ -78,6 +84,17 @@ const values = (f) => ({ username: f.username, password: f.password, code: f.cod
 const theme = async () => (await chrome.storage.local.get("theme")).theme ?? "dark";
 
 // ---- pages ----
+
+// Pages that are open during an update keep the old script, which is cut off
+// from then on, so give them the new one. Firefox does this by itself.
+chrome.runtime.onInstalled.addListener(async () => {
+  for (const tab of await chrome.tabs.query({ url: ["https://*/*", "http://*/*"] })) {
+    if (tab.discarded) continue;
+    const target = { tabId: tab.id, allFrames: true };
+    chrome.scripting.executeScript({ target, func: () => { window.__cryptarchLate = true; } })
+      .then(() => chrome.scripting.executeScript({ target, files: ["content.js"] })).catch(() => {});
+  }
+});
 
 // Logins typed into a tab, waiting for the user to say whether to save them.
 // Kept in memory only, and dropped after a few minutes.
@@ -151,12 +168,19 @@ async function onPage(m, sender) {
     await remember(host, m.item);
     return values(f);
   }
+  if (m.type === "theme") return theme();
   if (m.type === "generate") {
-    const r = await ask({ cmd: "generate" });
+    const r = await ask({ cmd: "generate_here", url });
     return r.password ? { password: r.password } : null;
   }
   if (m.type === "unlock") {
-    await ask({ cmd: "show" });
+    // Unlock in the extension's window, or in the app where the browser is too
+    // old to open it for us.
+    try {
+      await chrome.action.openPopup({ windowId: tab.windowId });
+    } catch {
+      await ask({ cmd: "show" });
+    }
     return null;
   }
 
@@ -224,9 +248,13 @@ async function toTab(tabId, msg) {
   }
 }
 
-const PASS = new Set(["search", "icons", "shelves", "item", "copy", "edit", "add_folder", "trash", "restore", "generate", "copy_generated", "shares", "share", "unshare", "share_file", "leaks", "sync", "lock", "show", "show_item", "pair"]);
+const PASS = new Set(["start", "unlock", "switch", "search", "icons", "shelves", "item", "copy", "edit", "add_folder", "trash", "restore", "generate", "copy_generated", "made", "copy_made", "clear_made", "shares", "share", "unshare", "share_file", "leaks", "sync", "lock", "show", "show_item", "pair"]);
+
+// Raise this, here and in popup.js, whenever the two have to match.
+const BUILD = 4;
 
 async function onPopup(m) {
+  if (m.cmd === "build") return BUILD;
   const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   const url = tab?.url ?? "";
   if (PASS.has(m.cmd)) return ask({ ...m, url, by_hand: true });

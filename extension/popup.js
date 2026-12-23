@@ -167,9 +167,11 @@ let forms = {};
 let chosen = null;
 let pairing = false;
 let clock = 0;
+let started = 0;
+let drawn = "";
 
 // The dock button that each view belongs to.
-const HOME = { generator: "gen", shares: "links", share: "links", shared: "links" };
+const HOME = { generator: "gen", history: "gen", shares: "links", share: "links", shared: "links" };
 function show(name, ...kids) {
   view = name;
   clearInterval(clock);
@@ -220,15 +222,25 @@ async function refresh() {
     return;
   }
   $("menu").hidden = true;
-  if (before.state === s.state && view === "message") return;
+  // The app is started when this window opens and needs it, and only once.
+  if (s.state === "closed" && !started) {
+    started = Date.now();
+    send("start");
+  }
+  const waiting = s.state === "closed" && Date.now() - started < 8000;
+  const same = JSON.stringify([s.state, s.unlock, s.account, s.accounts?.length, waiting]);
+  if (same === drawn && view === "message") return;
+  drawn = same;
+  if (waiting) return say("Starting Cryptarch…", "It runs in the background; no window opens.");
   message();
 }
 
+const say = (lead, text, ...rest) => show("message", el("div", { className: "hello" }, emblem(), el("p", { className: "lead" }, lead), el("p", {}, text), ...rest));
 function message() {
-  const say = (lead, text, ...rest) => show("message", el("div", { className: "hello" }, emblem(), el("p", { className: "lead" }, lead), el("p", {}, text), ...rest));
   const open = () => send("show");
   switch (status.state) {
     case "locked":
+      if (status.unlock) return unlocker();
       return say("Cryptarch is locked", "Unlock the app to use your vault here. Your master password is only ever typed there.", button("Unlock in the app", open, "go wide"));
     case "closed":
       return say("Cryptarch isn't running", "The app has to be running to use your vault here.", button("Start Cryptarch", open, "go wide"));
@@ -242,6 +254,39 @@ function message() {
     default:
       return say("Not set up yet", "In Cryptarch, open Settings and choose Set up under Browser extension. Then restart your browser.");
   }
+}
+
+// Which account an address belongs to matters only when two share one.
+const accountName = (a) => (status.accounts.filter((x) => x.email === a.email).length > 1 ? `${a.email}, ${a.server}` : a.email);
+
+function unlocker() {
+  const all = status.accounts ?? [];
+  const at = all.find((a) => a.id === status.account);
+  const pass = el("input", { type: "password", autocomplete: "off", "aria-label": "Master password", placeholder: "Master password" });
+  const problem = el("p", { className: "bad small" });
+  problem.setAttribute("role", "alert");
+  const go = el("button", { className: "go wide" }, "Unlock");
+  const which = all.length > 1
+    ? el("select", { "aria-label": "Account", on: { change: async (e) => { await send("switch", { item: e.target.value }); refresh(); } } },
+      ...all.map((a) => el("option", { value: a.id, selected: a.id === status.account }, accountName(a) + (a.unlocked ? " (unlocked)" : ""))))
+    : el("p", {}, at?.email ?? "");
+  show("message", el("form", { className: "hello", on: { submit: async (e) => {
+    e.preventDefault();
+    if (!pass.value) return pass.focus();
+    go.disabled = true;
+    go.textContent = "Unlocking…";
+    problem.textContent = "";
+    const r = await send("unlock", { password: pass.value });
+    pass.value = "";
+    if (r?.state === "ready") return refresh();
+    go.disabled = false;
+    go.textContent = "Unlock";
+    problem.textContent = r?.error ?? "That didn't work. Try again.";
+    pass.focus();
+  } } }, emblem(), el("p", { className: "lead" }, "Unlock Cryptarch"), which,
+  el("div", { className: "with" }, pass, el("div", { className: "acts" }, peek((open) => (pass.type = open ? "text" : "password")))), problem, go,
+  button("Open the app instead", () => send("show"), "plain")));
+  pass.focus();
 }
 
 async function start() {
@@ -418,6 +463,8 @@ function peek(change) {
   return b;
 }
 
+// Links made while this window is open, by item.
+const links = new Map();
 async function item(id, quiet) {
   if (view === "list") place = main.scrollTop;
   const r = await send("item", { item: id });
@@ -480,7 +527,7 @@ async function item(id, quiet) {
     r.can_edit && tool("star", r.favorite ? "Remove from favorites" : "Add to favorites", async () => {
       if (await run("edit", { item: id, draft: draftOf({ ...r, favorite: !r.favorite }) })) item(id, true);
     }, r.favorite ? "lit" : ""),
-    r.login && r.password && tool("link", "Share", () => share({ id, name: r.name })),
+    r.login && r.password && tool("link", "Share with options", () => share({ id, name: r.name })),
     r.can_edit && tool("pencil", "Edit", () => edit(r)),
     r.can_edit && tool("trash", "Delete", () => foot(el("p", {}, "Move this to the trash?"), button("Keep", () => foot()), button("Delete", async () => {
       if (await run("trash", { item: id })) {
@@ -489,6 +536,30 @@ async function item(id, quiet) {
       }
     }, "bad"))),
   ];
+  // One click: a link to this login that works for a day, already copied. The
+  // icon at the top is for choosing how long and who.
+  const linked = el("div");
+  const drawLink = () => {
+    const link = links.get(id);
+    if (!link) return;
+    linked.replaceChildren(group(el("div", { className: "field" }, el("div", {}, el("small", {}, "Share link, works for 1 day"), el("output", {}, link)),
+      copier(async () => { await navigator.clipboard.writeText(link); return true; }, "Copy link"))),
+      el("p", { className: "small", style: "margin:0 2px 12px" }, "Anyone with this link sees the username, password and website. Stop it any time under Links."));
+  };
+  drawLink();
+  const quick = button("Share link", async () => {
+    quick.disabled = true;
+    quick.textContent = "Making link…";
+    const r = await run("share", { item: id, share: { password_only: false, name: "", hours: 24, opens: 0, access: "anyone" } });
+    quick.disabled = false;
+    quick.textContent = "Share link";
+    if (!r?.link) return;
+    links.set(id, r.link);
+    drawLink();
+    linked.scrollIntoView({ block: "nearest" });
+    // The browser may refuse when making the link took long; the button is there then.
+    await navigator.clipboard.writeText(r.link).then(() => toast("Link copied"), () => toast("Link ready to copy"));
+  });
   const web = (u) => (/^https?:\/\//.test(u) ? u : u.includes("://") ? null : `https://${u}`);
   const top = main.scrollTop;
   const site = !r.trashed && r.login && status.host;
@@ -501,8 +572,11 @@ async function item(id, quiet) {
     group(...r.uris.map((u) => line("Website", u, null, false, null, web(u) && tool("open", "Open website", () => chrome.tabs.create({ url: web(u) }))))),
     group(...(r.passkeys ?? []).map((k) => line("Passkey", `${k.user || "Account"} on ${k.site}${k.created ? `, saved ${when(k.created)}` : ""}`, null, false)),
       ...r.fields.map((f, n) => line(f.label, f.value, String(n), f.hidden))),
+    group(...(r.files ?? []).map((f) => line(`File, ${f.size}`, f.name || "Name can't be read", null, false, null, tool("open", "Open the app to save this file", () => send("show_item", { item: id }))))),
     group(line("Notes", r.notes, "notes")),
+    linked,
     r.login && r.password && el("div", { className: "after" },
+      !r.trashed && quick,
       button(r.history.length ? `Revisions (${r.history.length})` : "Revisions", () => revisions(r)),
       el("small", {}, r.password_changed ? `Password changed ${when(r.password_changed)}` : r.changed ? `Last changed ${when(r.changed)}` : "")));
   bar(back, "", ...acts);
@@ -640,13 +714,26 @@ async function edit(r, type) {
   const [uris, urisBox] = box("Websites, one per line", "textarea", { value: r.uris.join("\n"), rows: 2 });
   const [totp, totpBox] = box("One-time code secret", "input", { value: r.totp, type: "password" });
   const [notes, notesBox] = box("Notes", "textarea", { value: r.notes, rows: 3 });
-  // New items can also go straight into an organization's folder.
-  const folder = el("select", { id: "f-folder" }, el("option", { value: "" }, "No folder"));
-  for (const org of new Set(folders.map((f) => f.org))) {
-    const group = folders.filter((f) => f.org === org && (!org || (fresh && f.writable))).map((f) => el("option", { value: `${org ? "shared" : "folder"}:${f.id}` }, f.name));
-    if (group.length) folder.append(el("optgroup", { label: org ? folders.find((f) => f.org === org).org_name : "My folders" }, ...group));
-  }
-  folder.value = at?.writable ? `${at.org ? "shared" : "folder"}:${at.id}` : r.folder ? `folder:${r.folder}` : "";
+  // Where it goes. A new item can also go into an organization, always in one of
+  // its folders; one that exists stays with its owner.
+  const orgs = new Map(fresh ? folders.filter((f) => f.org && f.writable).map((f) => [f.org, f.org_name]) : []);
+  const owner = el("select", { id: "f-owner" }, el("option", { value: "" }, "My vault"), ...[...orgs].map(([id, n]) => el("option", { value: id }, n)));
+  const folder = el("select", { id: "f-folder" });
+  const seen = el("p", { className: "small", style: "margin:6px 1px 0" });
+  const fill = (id) => {
+    const org = owner.value;
+    folder.replaceChildren(...(org ? [] : [el("option", { value: "" }, "No folder")]),
+      ...folders.filter((f) => (f.org ?? "") === org && (!org || f.writable)).map((f) => el("option", { value: f.id }, f.name)));
+    folder.value = id ?? folder.options[0].value;
+    seen.textContent = org ? `Everyone in ${orgs.get(org)} who can use this folder will see it.` : "";
+    seen.hidden = !org;
+  };
+  owner.addEventListener("change", () => fill());
+  owner.value = at?.writable && at.org ? at.org : "";
+  fill(at?.writable ? at.id : r.folder);
+  const place = el("div", {}, el("div", { className: "pairs" },
+    orgs.size > 0 && el("div", {}, el("label", { for: "f-owner" }, "Vault"), owner),
+    el("div", { className: orgs.size ? "" : "full" }, el("label", { for: "f-folder" }, "Folder"), folder)), seen);
   const star = el("input", { type: "checkbox", checked: r.favorite });
   const eye = (e) => peek((open) => (e.type = open ? "text" : "password"));
   const options = el("div", { hidden: true });
@@ -676,15 +763,14 @@ async function edit(r, type) {
   const cancel = () => (fresh ? list(true) : item(r.id));
   const body = form(async () => {
     save.disabled = true;
-    const [where, id] = folder.value.split(":");
-    const draft = { kind: type, special: [...own].map(([k, e]) => [k, e.value]), shared: where === "shared" ? id : null, name: name.value, username: user.value, password: r.login ? pass.value : "", totp: totp.value, uris: uris.value.split("\n"), notes: notes.value, folder: where === "folder" ? id : null, favorite: star.checked, custom: custom() };
+    const draft = { kind: type, special: [...own].map(([k, e]) => [k, e.value]), shared: owner.value ? folder.value : null, name: name.value, username: user.value, password: r.login ? pass.value : "", totp: totp.value, uris: uris.value.split("\n"), notes: notes.value, folder: owner.value ? null : folder.value || null, favorite: star.checked, custom: custom() };
     const done = await run("edit", { item: r.id ?? "", draft });
     save.disabled = false;
     if (done) {
       toast("Saved");
       item(done.saved);
     }
-  }, nameBox, ...parts, customBox, notesBox, el("label", { for: "f-folder" }, "Folder"), folder,
+  }, nameBox, place, ...parts, customBox, notesBox,
   el("label", { className: "check", style: "margin:14px 2px 4px" }, "Favorite", star));
   show("edit", body);
   const title = TYPES.find((t) => t[0] === type)?.[2] ?? "Item";
@@ -803,10 +889,33 @@ async function generator() {
     [...meter.children].forEach((x, n) => x.classList.toggle("on", n < level));
   });
   show("generator", out, meter, note, opts);
-  bar(() => list(true), "Password generator");
+  bar(() => list(true), "Password generator", button("History", history));
   foot(button("Another", () => opts.again(), "wide"), button("Copy", async () => {
     if (await run("copy_generated")) toast("Copied");
   }, "go wide"));
+}
+
+// Generated passwords used lately, in case one was never saved.
+async function history() {
+  const r = await run("made");
+  if (!r) return;
+  show("history", el("p", { style: "margin-left:2px" }, "Passwords you copied or used on a site."),
+    !r.made.length && el("p", { className: "empty", style: "padding-top:90px" }, "Nothing yet."),
+    r.made.length > 0 && group(...r.made.map((m) => {
+      const out = el("output", { className: "mono" }, "••••••••••••");
+      return el("div", { className: "field" }, el("div", {}, el("small", {}, m.site ? `${m.site}, ${m.when}` : `Copied ${m.when}`), out),
+        peek((open) => out.replaceChildren(...(open ? colored(m.password) : ["••••••••••••"]))),
+        copier(() => run("copy_made", { item: m.id })));
+    })),
+    el("p", { className: "small", style: "margin-left:2px" }, "The last 50 are kept, encrypted, on this computer only. Signing out removes them."));
+  bar(generator, "Generator history");
+  let sure = false;
+  foot(r.made.length > 0 && button("Clear history", async (e) => {
+    if (!sure) {
+      sure = true;
+      e.target.textContent = "Clear all of it?";
+    } else if (await run("clear_made")) history();
+  }, "wide"));
 }
 
 // ---- controls ----
@@ -835,18 +944,44 @@ const dock = (id, name, text, click) => {
 dock("vault", "key", "Vault", () => list(true));
 dock("gen", "dice", "Generator", generator);
 dock("links", "link", "Links", shares);
-dock("lock", "lock", "Lock", async () => { await send("lock"); refresh(); });
 dock("more", "more", "More", () => {
   if (!$("menu").hidden) return toMenu(null);
-  const entry = (name, text, act) => el("button", { type: "button", on: { click: async () => { toMenu(null); await act(); } } }, icon(name), text);
+  const entry = (name, text, act) => el("button", { type: "button", on: { click: async () => { toMenu(null); await act(); } } }, icon(name), el("span", {}, text));
   const auto = el("input", { type: "checkbox", checked: status.auto, on: { change: (e) => send("auto", { on: e.target.checked }) } });
   toMenu($("more"),
     el("label", { className: "check" }, auto, "Fill in logins automatically"),
     ...(status.never ? [entry("save", "Offer to save logins here again", async () => { await send("allow_saving"); toast("Turned back on for this site"); })] : []),
+    ...((status.accounts?.length ?? 0) > 1 ? [el("hr"), ...status.accounts.map((a) => {
+      const b = entry(a.id === status.account ? "check" : "person", accountName(a), async () => {
+        if (a.id === status.account) return;
+        await send("switch", { item: a.id });
+        refresh();
+      });
+      if (a.id === status.account) b.classList.add("lit");
+      else if (!a.unlocked) b.title = "Locked";
+      return b;
+    })] : []),
     el("hr"),
     entry("sync", "Sync now", async () => (await run("sync")) && toast("Syncing")),
-    entry("open", "Open the app", () => send("show")));
+    entry("open", "Open the app", () => send("show")),
+    el("hr"),
+    el("button", { type: "button", on: { click: confirmLock } }, icon("lock"), "Lock"));
 });
+// Asked in the same menu, so nothing on screen is lost by changing your mind.
+function confirmLock(e) {
+  // The click must not count as one outside the menu once its button is gone.
+  e.stopPropagation();
+  const stay = button("Cancel", () => toMenu(null), "wide");
+  toMenu($("more"), el("div", { className: "sure" },
+    el("p", { className: "lead" }, "Lock Cryptarch?"),
+    el("p", {}, "This locks every account. To open them again you need your master password."),
+    el("div", { className: "acts" }, stay, button("Lock", async () => {
+      toMenu(null);
+      await send("lock");
+      refresh();
+    }, "go wide"))));
+  stay.focus();
+}
 document.addEventListener("click", (e) => {
   if (!$("menu").hidden && !$("menu").contains(e.target) && !$("more").contains(e.target) && !$("new").contains(e.target)) toMenu(null);
 }, true);
@@ -873,5 +1008,17 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
-refresh();
-setInterval(refresh, 700);
+// After the files are updated the browser keeps running the old background
+// script beside this new window. Restart the extension then; the next time it
+// is opened, both are new. At most once a minute, in case that doesn't help.
+const BUILD = 4;
+async function open() {
+  if ((await send("build").catch(() => null)) !== BUILD && Date.now() - (Number(localStorage.restarted) || 0) > 60000) {
+    localStorage.restarted = Date.now();
+    say("Cryptarch was updated", "Open this window again to go on.");
+    return setTimeout(() => chrome.runtime.reload(), 1200);
+  }
+  refresh();
+  setInterval(refresh, 700);
+}
+open();

@@ -2,15 +2,17 @@
 //! interface through channels, so the window never waits on network or crypto.
 
 use crate::{
-    agent,
+    agent, attach, backup,
     api::{Api, ApiError, Factor, Urls},
     bridge,
     crypto::{self, CryptoError, Kdf, MasterKey, SymKey},
     icons::Icons,
     health::{self, Health, Print},
+    made::{self, Made},
     model::{self, Draft, Folder, Item, Keys, Kind},
     push::{self, Push},
     send::{self, NewShare, Share},
+    shared::{self, Org},
     store::{account_id, Account, Settings, Store},
     util::{unix_now, Recipe, Totp},
 };
@@ -43,6 +45,22 @@ pub enum Cmd {
     Save(Draft),
     /// Make a folder in the user's own vault; `/` in the name nests it.
     AddFolder(String),
+    /// Folders inside it move along with it.
+    RenameFolder { id: String, name: String },
+    DeleteFolder(String),
+    /// Make a folder for an organization, for the user alone or for everyone who
+    /// can use the folder `like`.
+    AddShared { org: String, name: String, like: Option<String> },
+    /// Put an item in exactly these folders of its organization.
+    Place { item: String, folders: Vec<String> },
+    /// Put items in one of the user's own folders, or none.
+    Move { items: Vec<String>, folder: Option<String> },
+    TrashMany(Vec<String>),
+    AddFile { item: String, path: std::path::PathBuf },
+    SaveFile { item: String, file: String, path: std::path::PathBuf },
+    DeleteFile { item: String, file: String },
+    /// Write an encrypted copy of the vault. Needs the master password too.
+    Backup { path: std::path::PathBuf, master: Secret, password: Secret, shared: bool },
     Trash(String),
     Restore(String),
     Refresh,
@@ -64,6 +82,9 @@ pub enum Cmd {
     Pair { print: String, allow: bool },
     Share(NewShare),
     Unshare(String),
+    /// A generated password was copied; keep it in the history.
+    Made(Secret),
+    ClearMade,
     /// Ask the leak service about every password.
     CheckLeaks,
     /// Look up a website's icon.
@@ -85,6 +106,18 @@ pub struct Who {
     pub unlocked: bool,
 }
 
+impl Who {
+    /// The server without the parts nobody reads.
+    pub fn server_name(&self) -> &str {
+        server_name(&self.server)
+    }
+}
+pub fn server_name(server: &str) -> &str {
+    let s = server.trim().trim_end_matches('/');
+    let s = s.split_once("://").map_or(s, |s| s.1);
+    if s.is_empty() { "bitwarden.com" } else { s }
+}
+
 pub enum Evt {
     SignedOut(Option<String>),
     /// All accounts, and which one is on screen. None while signing in.
@@ -98,12 +131,23 @@ pub enum Evt {
     NewDevice,
     /// The vault is open. Items follow in the same event.
     Vault { items: Vec<Item>, folders: Vec<Folder> },
+    /// Organizations the user can make shared folders in. Comes before `Vault`.
+    Orgs(Vec<Org>),
+    /// Generated passwords used lately, newest first.
+    Made(Vec<Made>),
+    /// The item was put in other shared folders, or why not.
+    Placed(Result<(), String>),
     /// `live` is true when another device made the change.
     Upsert { item: Box<Item>, live: bool },
     Remove(String),
     Saved(String),
     /// The new folder's id, or why it wasn't made.
     FolderAdded(Result<String, String>),
+    /// A folder was renamed or deleted, or why not.
+    FolderChanged(Result<String, String>),
+    /// A file on this item was added, saved or deleted, or why not.
+    File(String, Result<String, String>),
+    BackedUp(Result<String, String>),
     Verified { item: String, ok: bool },
     Link(Link),
     /// A short message for the user: a result or a problem.
@@ -190,6 +234,7 @@ struct Session {
     collections: Vec<Value>,
     tree: Vec<Folder>,
     sends: Vec<Value>,
+    policies: Vec<Value>,
     health: HashMap<String, Health>,
     /// Goes up with every change, so the extension knows when to look again.
     version: u64,
@@ -214,6 +259,7 @@ struct Session {
     fetching: HashSet<String>,
     /// The last password made for the extension, so the app can copy it.
     generated: Secret,
+    made: Vec<Made>,
     leaks_checked: bool,
     recheck: bool,
     /// SSH keys the user allowed until the vault locks.
@@ -238,13 +284,23 @@ impl Drop for Session {
 enum Done {
     Prelogin(Result<Attempt, String>),
     Login(Box<Attempt>, Result<(String, Secret), ApiError>),
-    Unlock(Result<SymKey, CryptoError>, Account),
+    Unlock(Result<SymKey, CryptoError>, Account, Option<oneshot::Sender<Value>>),
     Sync(u64, Result<Value, ApiError>),
     Revision(Result<Value, ApiError>),
     Fetched { id: String, seq: u64, result: Result<Value, ApiError> },
     Saved(Result<Value, ApiError>, &'static str),
     Trashed(String, Result<Value, ApiError>),
     Folder(Result<Value, ApiError>, Option<oneshot::Sender<Value>>),
+    /// Folders as they are now, those gone, and what to tell the user.
+    Folders { changed: Vec<Value>, gone: Option<String>, result: Result<String, String> },
+    AddedShared(Result<Value, String>),
+    /// Shared folders with their new names, the one deleted, and what to tell the user.
+    SharedFolders { named: Vec<(String, String)>, gone: Option<String>, result: Result<String, String> },
+    Placed(String, Result<Option<Value>, String>),
+    /// These items got a new value for a field.
+    Many { items: Vec<String>, field: &'static str, to: Value, result: Result<String, String> },
+    File { item: String, now: Option<Value>, result: Result<String, String> },
+    BackedUp(Result<String, String>),
     /// Saved for the browser, which is waiting for the outcome.
     Stored(oneshot::Sender<Value>, Result<Value, ApiError>),
     Shared(Result<Value, String>, Option<oneshot::Sender<Value>>),
@@ -274,7 +330,7 @@ pub fn start(store: Store, notify: impl Fn(bool) + Send + Sync + 'static) -> Han
     store.migrate(&settings);
     let mut e = Engine {
         at: None, parked: HashMap::new(), settings, store, out, notify: Box::new(notify), activity: activity.clone(),
-        attempt: None, session: None, epoch: 0, seq: 0, done_tx, push_tx, ssh_tx: None, ssh: None, passkeys: HashMap::new(), passkey_sites: HashSet::new(), unlocked_before: false,
+        attempt: None, session: None, epoch: 0, unlocking: 0, seq: 0, done_tx, push_tx, ssh_tx: None, ssh: None, passkeys: HashMap::new(), passkey_sites: HashSet::new(), unlocked_before: false,
     };
     let (ssh_tx, ssh_rx) = mpsc::unbounded_channel();
     e.ssh_tx = Some(ssh_tx);
@@ -297,6 +353,8 @@ struct Engine {
     parked: HashMap<String, Session>,
     /// Bumped on switch, lock and sign-out; replies from an earlier epoch are dropped.
     epoch: u64,
+    /// The epoch a master password is being checked in, so one is at a time.
+    unlocking: u64,
     seq: u64,
     done_tx: mpsc::UnboundedSender<(u64, Done)>,
     push_tx: mpsc::UnboundedSender<(u64, Push)>,
@@ -374,15 +432,7 @@ impl Engine {
                     });
                 }
             }
-            Cmd::Unlock(pw) => {
-                let Some(account) = self.account() else { return self.sign_out(None) };
-                self.epoch += 1;
-                self.spawn(async move {
-                    let a = account.clone();
-                    let r = blocking(move || open_user_key(&pw, &a)).await;
-                    Done::Unlock(r, account)
-                });
-            }
+            Cmd::Unlock(pw) => self.unlock(pw, None),
             Cmd::Verify { item, password } => {
                 let Some(s) = &self.session else { return };
                 let account = s.account.clone();
@@ -395,6 +445,27 @@ impl Engine {
             }
             Cmd::Save(draft) => self.save(draft),
             Cmd::AddFolder(name) => self.add_folder(name, None),
+            Cmd::Made(p) => self.note_made(&p, ""),
+            Cmd::ClearMade => self.clear_made(),
+            Cmd::AddShared { org, name, like } => self.add_shared(org, name, like),
+            Cmd::Place { item, folders } => self.place(item, folders),
+            Cmd::RenameFolder { id, name } => self.rename_folder(id, name),
+            Cmd::DeleteFolder(id) => self.delete_folder(id),
+            Cmd::Move { items, folder } => {
+                let to = json!(folder);
+                self.many(items, "/ciphers/move", json!({ "folderId": folder }), "folderId", to, "moved");
+            }
+            Cmd::TrashMany(items) => {
+                let items = items.into_iter().filter(|i| self.session.as_ref().and_then(|s| s.items.get(i)).is_some_and(|i| i.can_edit)).collect();
+                self.many(items, "/ciphers/delete", json!({}), "deletedDate", json!("now"), "moved to trash");
+            }
+            Cmd::AddFile { item, path } => self.file(item, move |api, i| async move {
+                let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                attach::add(api, i, path).await.map(|v| (Some(v), format!("{name} added")))
+            }),
+            Cmd::SaveFile { item, file, path } => self.file(item, move |api, i| async move { attach::save(api, i, file, path).await.map(|_| (None, "File saved".into())) }),
+            Cmd::DeleteFile { item, file } => self.file(item, move |api, i| async move { attach::remove(api, i, file).await.map(|v| (Some(v), "File deleted".into())) }),
+            Cmd::Backup { path, master, password, shared } => self.backup(path, master, password, shared),
             Cmd::Trash(id) => self.trash(id),
             Cmd::Restore(id) => self.restore(id),
             Cmd::Refresh => self.sync(),
@@ -469,6 +540,17 @@ impl Engine {
                 self.emit(Evt::AddAccount);
             }
         }
+    }
+
+    fn unlock(&mut self, pw: Secret, reply: Option<oneshot::Sender<Value>>) {
+        let Some(account) = self.account() else { return self.sign_out(None) };
+        self.epoch += 1;
+        self.unlocking = self.epoch;
+        self.spawn(async move {
+            let a = account.clone();
+            let r = blocking(move || open_user_key(&pw, &a)).await;
+            Done::Unlock(r, account, reply)
+        });
     }
 
     fn icon(&mut self, site: String) {
@@ -584,7 +666,7 @@ impl Engine {
                     self.emit(Evt::Notice(e.to_string()));
                 }
             },
-            Done::Unlock(Ok(user), account) => {
+            Done::Unlock(Ok(user), account, reply) => {
                 let api = Urls::from_server(&account.server).map(|u| Arc::new(Api::new(u)));
                 let refresh = user.decrypt_str(&account.refresh_token);
                 match (api, refresh) {
@@ -594,11 +676,21 @@ impl Engine {
                     }
                     _ => self.sign_out(Some("Sign in again to continue.".into())),
                 }
+                if let Some(r) = reply {
+                    let _ = r.send(json!({ "state": if self.session.is_some() { "ready" } else { "locked" } }));
+                }
             }
-            Done::Unlock(Err(e), _) => self.emit(Evt::Notice(match e {
-                CryptoError::BadMac => "That master password isn't right.".into(),
-                e => e.to_string(),
-            })),
+            Done::Unlock(Err(e), _, reply) => {
+                self.unlocking = 0;
+                let e = match e {
+                    CryptoError::BadMac => "That master password isn't right.".into(),
+                    e => e.to_string(),
+                };
+                match reply {
+                    Some(r) => { let _ = r.send(json!({ "state": "locked", "error": e })); }
+                    None => self.emit(Evt::Notice(e)),
+                }
+            }
             Done::Sync(seq, r) => self.synced(seq, r),
             Done::Revision(r) => {
                 let Some(s) = &mut self.session else { return };
@@ -653,8 +745,7 @@ impl Engine {
                 s.tree = read_folders(s);
                 s.dirty = true;
                 s.version += 1;
-                let (items, folders) = (s.items.values().cloned().collect(), s.tree.clone());
-                self.emit(Evt::Vault { items, folders });
+                self.show_again();
                 match reply {
                     Some(r) => { let _ = r.send(json!({ "state": "ready", "saved": id })); }
                     None => self.emit(Evt::FolderAdded(Ok(id))),
@@ -669,6 +760,76 @@ impl Engine {
                     None => self.emit(Evt::FolderAdded(Err(e))),
                 }
             }
+            Done::Folders { changed, gone, result } => {
+                let Some(s) = &mut self.session else { return };
+                let id = |v: &Value| model::text(v, "id").map(String::from);
+                s.folders.retain(|f| id(f) != gone && !changed.iter().any(|c| id(c) == id(f)));
+                s.folders.extend(changed);
+                s.tree = read_folders(s);
+                if let Some(g) = &gone {
+                    // The server takes its items out of it.
+                    let inside: Vec<String> = s.items.values().filter(|i| i.folder.as_ref() == Some(g)).map(|i| i.id.clone()).collect();
+                    self.set_field(&inside, "folderId", &Value::Null);
+                }
+                self.show_again();
+                self.emit(Evt::FolderChanged(result));
+                self.sync();
+            }
+            Done::AddedShared(Err(e)) => self.emit(Evt::FolderAdded(Err(format!("Not saved. {e}")))),
+            Done::AddedShared(Ok(v)) => {
+                let Some(s) = &mut self.session else { return };
+                let id = model::text(&v, "id").unwrap_or("").to_owned();
+                s.collections.retain(|c| model::text(c, "id") != Some(&id));
+                s.collections.push(v);
+                s.tree = read_folders(s);
+                self.show_again();
+                self.emit(Evt::FolderAdded(Ok(id)));
+                self.sync();
+            }
+            Done::SharedFolders { named, gone, result } => {
+                let Some(s) = &mut self.session else { return };
+                s.collections.retain(|c| gone.is_none() || model::text(c, "id") != gone.as_deref());
+                for c in &mut s.collections {
+                    if let Some((_, name)) = named.iter().find(|n| model::text(c, "id") == Some(&n.0)) {
+                        model::put(c, "name", json!(name));
+                    }
+                }
+                s.tree = read_folders(s);
+                if let Some(g) = &gone {
+                    let inside: Vec<(String, Vec<String>)> = s.items.values().filter(|i| i.collections.contains(g))
+                        .map(|i| (i.id.clone(), i.collections.iter().filter(|c| *c != g).cloned().collect())).collect();
+                    for (id, left) in inside {
+                        self.set_field(&[id], "collectionIds", &json!(left));
+                    }
+                }
+                self.show_again();
+                self.emit(Evt::FolderChanged(result));
+                // Which items the user can still see is up to the server.
+                self.sync();
+            }
+            Done::Placed(item, result) => {
+                self.seq += 1;
+                match result {
+                    Ok(Some(v)) => self.upsert(v, self.seq, false),
+                    Ok(None) => self.remove(&item, self.seq),
+                    Err(e) => return self.emit(Evt::Placed(Err(format!("Not saved. {e}")))),
+                }
+                self.emit(Evt::Placed(Ok(())));
+            }
+            Done::Many { items, field, to, result } => {
+                self.set_field(&items, field, &to);
+                self.show_again();
+                self.emit(match result { Ok(m) => Evt::Info(m), Err(e) => Evt::Notice(e) });
+                self.sync();
+            }
+            Done::File { item, now, result } => {
+                if let Some(v) = now {
+                    self.seq += 1;
+                    self.upsert(v, self.seq, false);
+                }
+                self.emit(Evt::File(item, result));
+            }
+            Done::BackedUp(r) => self.emit(Evt::BackedUp(r)),
             Done::Stored(reply, Ok(v)) => {
                 let id = model::text(&v, "id").unwrap_or("").to_owned();
                 self.seq += 1;
@@ -764,13 +925,16 @@ impl Engine {
         self.store.account(self.at.as_ref()?)
     }
 
-    fn emit_accounts(&self) {
-        let all = self.store.accounts().into_iter().map(|a| {
+    fn who(&self) -> Vec<Who> {
+        self.store.accounts().into_iter().map(|a| {
             let id = a.id();
             let unlocked = self.parked.contains_key(&id) || (self.session.is_some() && self.at.as_ref() == Some(&id));
             Who { id, email: a.email, server: a.server, unlocked }
-        }).collect();
-        self.emit(Evt::Accounts { all, at: self.at.clone() });
+        }).collect()
+    }
+
+    fn emit_accounts(&self) {
+        self.emit(Evt::Accounts { all: self.who(), at: self.at.clone() });
     }
 
     /// Step away from the account on screen. If it is unlocked it stays so in
@@ -816,7 +980,7 @@ impl Engine {
         self.session = Some(s);
         self.emit_accounts();
         self.emit(Evt::Switched);
-        self.emit(Evt::Vault { items, folders });
+        self.show_vault(items, folders);
         self.emit(Evt::Health { found, leaks_checked });
         self.emit_shares();
         self.emit(Evt::Link(Link::Connecting));
@@ -832,9 +996,10 @@ impl Engine {
         let (push, first, id) = (self.listen(api.clone(), refresh.clone()), refresh.clone(), account.id());
         let icons = Icons::new(api.urls.icons.clone(), self.store.home(&id).join("icons"), user.clone());
         self.at = Some(id);
+        let made = made::load(&self.store, &account.id(), &user);
         self.session = Some(Session {
-            proven: Instant::now(), icons, pictures: HashMap::new(), fetching: HashSet::new(),
-            api: api.clone(), account, profile: Value::Null, folders: vec![], collections: vec![], tree: vec![], sends: vec![], health: HashMap::new(), version: 0, items: HashMap::new(),
+            made, proven: Instant::now(), icons, pictures: HashMap::new(), fetching: HashSet::new(),
+            api: api.clone(), account, profile: Value::Null, folders: vec![], collections: vec![], tree: vec![], sends: vec![], policies: vec![], health: HashMap::new(), version: 0, items: HashMap::new(),
             keys: Arc::new(Keys { user, orgs: HashMap::new() }), touched: HashMap::new(), push,
             live: false, syncing: true, sync_again: false, revision: None, last_poll: Instant::now(),
             saved_refresh: first, dirty: false, leaks: HashMap::new(), generated: Default::default(), leaks_checked: false, recheck: false,
@@ -922,6 +1087,7 @@ impl Engine {
         s.folders = model::list(&v, "folders").to_vec();
         s.collections = ["collections", "sharedFolders"].iter().map(|k| model::list(&v, k)).find(|l| !l.is_empty()).unwrap_or(&[]).to_vec();
         s.sends = model::list(&v, "sends").to_vec();
+        s.policies = model::list(&v, "policies").to_vec();
         s.profile = profile;
         s.keys = keys;
         s.tree = read_folders(s);
@@ -932,7 +1098,7 @@ impl Engine {
         let folders = s.tree.clone();
         s.recheck = true;
         s.version += 1;
-        self.emit(Evt::Vault { items, folders });
+        self.show_vault(items, folders);
         self.emit_shares();
         self.resume_passkeys();
     }
@@ -1106,6 +1272,224 @@ impl Engine {
         self.spawn(async move { Done::Folder(api.call(Method::POST, "/folders", Some(&req)).await, reply) });
     }
 
+    fn note_made(&mut self, password: &str, site: &str) {
+        let Some(s) = &mut self.session else { return };
+        made::add(&mut s.made, password, site);
+        made::save(&self.store, &s.account.id(), &s.keys.user, &s.made);
+        let all = s.made.clone();
+        self.emit(Evt::Made(all));
+    }
+
+    fn clear_made(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        s.made.clear();
+        made::save(&self.store, &s.account.id(), &s.keys.user, &[]);
+        self.emit(Evt::Made(vec![]));
+    }
+
+    fn show_vault(&self, items: Vec<Item>, folders: Vec<Folder>) {
+        if let Some(s) = &self.session {
+            self.emit(Evt::Orgs(model::list(&s.profile, "organizations").iter().filter(|o| shared::can_add(o)).filter_map(|o| {
+                let id = model::text(o, "id")?;
+                s.keys.orgs.contains_key(id).then(|| Org { id: id.to_owned(), name: model::text(o, "name").unwrap_or("Organization").to_owned() })
+            }).collect()));
+            self.emit(Evt::Made(s.made.clone()));
+        }
+        self.emit(Evt::Vault { items, folders });
+    }
+
+    /// Send the interface the vault as it is now.
+    fn show_again(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        s.dirty = true;
+        s.version += 1;
+        let (items, folders) = (s.items.values().cloned().collect(), s.tree.clone());
+        self.show_vault(items, folders);
+    }
+
+    /// Change one field of these items here, after the server has.
+    fn set_field(&mut self, items: &[String], field: &str, to: &Value) {
+        self.seq += 1;
+        let Some(s) = &mut self.session else { return };
+        for id in items {
+            let Some(old) = s.items.get(id) else { continue };
+            let mut raw = (*old.raw).clone();
+            model::put(&mut raw, field, to.clone());
+            if let Some(mut i) = Item::from_raw(raw, &s.keys) {
+                tag(&mut i, &s.tree);
+                s.touched.insert(id.clone(), self.seq);
+                s.items.insert(id.clone(), i);
+            }
+        }
+        s.recheck = true;
+    }
+
+    fn rename_folder(&self, id: String, name: String) {
+        let Some(s) = &self.session else { return };
+        let name = name.split('/').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
+        let Some(org) = s.tree.iter().find(|f| f.id == id).map(|f| f.org.as_ref().map(|o| o.0.clone())) else { return };
+        let own = || s.tree.iter().filter(|f| f.org.as_ref().map(|o| &o.0) == org.as_ref());
+        let Some(old) = own().find(|f| f.id == id).map(|f| f.name.clone()) else { return };
+        let below = format!("{old}/");
+        if name.is_empty() {
+            return self.emit(Evt::FolderChanged(Err("Give the folder a name first.".into())));
+        }
+        if name.to_lowercase().starts_with(&below.to_lowercase()) {
+            return self.emit(Evt::FolderChanged(Err("A folder can't go inside itself.".into())));
+        }
+        if own().any(|f| f.id != id && f.name.eq_ignore_ascii_case(&name)) {
+            return self.emit(Evt::FolderChanged(Err("There's already a folder with that name.".into())));
+        }
+        // A folder's place is part of its name, so those inside are renamed too.
+        let family = || own().filter(|f| f.id == id || f.name.starts_with(&below));
+        let Some(key) = org.as_ref().map_or(Some(&s.keys.user), |o| s.keys.orgs.get(o)) else { return };
+        let named = |f: &Folder| (f.id.clone(), key.encrypt(format!("{name}{}", &f.name[old.len()..]).as_bytes()));
+        let api = s.api.clone();
+        if let Some(org) = org.clone() {
+            if let Some(f) = family().find(|f| !f.manage) {
+                return self.emit(Evt::FolderChanged(Err(format!("You don't have permission to rename {}.", f.name))));
+            }
+            let all = family().map(named).collect();
+            return self.spawn(async move {
+                let (named, r) = shared::rename(&api, &org, all).await;
+                Done::SharedFolders { named, gone: None, result: r.map(|_| "Folder renamed".into()).map_err(|e| format!("Not renamed. {e}")) }
+            });
+        }
+        let all: Vec<(String, Value)> = family().map(named).map(|(id, name)| (id, json!({ "name": name }))).collect();
+        self.spawn(async move {
+            let mut changed = vec![];
+            for (id, req) in all {
+                match api.call(Method::PUT, &format!("/folders/{id}"), Some(&req)).await {
+                    Ok(v) => changed.push(v),
+                    Err(e) => return Done::Folders { changed, gone: None, result: Err(format!("Not renamed. {e}")) },
+                }
+            }
+            Done::Folders { changed, gone: None, result: Ok("Folder renamed".into()) }
+        });
+    }
+
+    fn delete_folder(&self, id: String) {
+        let Some(s) = &self.session else { return };
+        let Some(f) = s.tree.iter().find(|f| f.id == id) else { return };
+        let api = s.api.clone();
+        if let Some((org, _)) = f.org.clone() {
+            if !f.removable {
+                return self.emit(Evt::FolderChanged(Err("You don't have permission to delete this folder.".into())));
+            }
+            return self.spawn(async move {
+                match shared::delete(&api, &org, &id).await {
+                    Ok(()) => Done::SharedFolders { named: vec![], gone: Some(id), result: Ok("Folder deleted".into()) },
+                    Err(e) => Done::SharedFolders { named: vec![], gone: None, result: Err(format!("Not deleted. {e}")) },
+                }
+            });
+        }
+        self.spawn(async move {
+            match api.call(Method::DELETE, &format!("/folders/{id}"), None).await {
+                Ok(_) | Err(ApiError::NotFound) => Done::Folders { changed: vec![], gone: Some(id), result: Ok("Folder deleted".into()) },
+                Err(e) => Done::Folders { changed: vec![], gone: None, result: Err(format!("Not deleted. {e}")) },
+            }
+        });
+    }
+
+    fn add_shared(&self, org: String, name: String, like: Option<String>) {
+        let Some(s) = &self.session else { return };
+        let name = name.split('/').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
+        let here = |f: &&Folder| f.org.as_ref().is_some_and(|o| o.0 == org);
+        let problem = if name.is_empty() { Some("Give the folder a name first.") }
+            else if s.tree.iter().filter(here).any(|f| f.name.eq_ignore_ascii_case(&name)) { Some("There's already a folder with that name.") }
+            else { None };
+        if let Some(e) = problem {
+            return self.emit(Evt::FolderAdded(Err(e.into())));
+        }
+        let (Some(me), Some(key)) = (shared::member(&s.profile, &org).map(String::from), s.keys.orgs.get(&org)) else {
+            return self.emit(Evt::FolderAdded(Err("Not saved. The server didn't say who you are in this organization.".into())));
+        };
+        let (api, name) = (s.api.clone(), key.encrypt(name.as_bytes()));
+        self.spawn(async move { Done::AddedShared(shared::add(&api, &org, &me, name, like).await) });
+    }
+
+    fn place(&self, item: String, mut folders: Vec<String>) {
+        let Some(s) = &self.session else { return };
+        let Some(i) = s.items.get(&item) else { return };
+        let place = |id: &String| s.tree.iter().find(|f| f.id == *id);
+        // Folders the user can't change keep the item, whatever was asked.
+        folders.retain(|id| place(id).is_some_and(|f| f.writable && f.org.as_ref().map(|o| &o.0) == i.org.as_ref()));
+        folders.extend(i.collections.iter().filter(|id| place(id).is_none_or(|f| !f.writable)).cloned());
+        let problem = if i.org.is_none() || !i.can_edit || !i.can_view { Some("You don't have permission to move this item.") }
+            else if folders.is_empty() { Some("Choose at least one folder.") }
+            else { None };
+        if let Some(e) = problem {
+            return self.emit(Evt::Placed(Err(e.into())));
+        }
+        let api = s.api.clone();
+        self.spawn(async move { let r = shared::place(&api, &item, &folders).await; Done::Placed(item, r) });
+    }
+
+    fn many(&self, items: Vec<String>, path: &'static str, req: Value, field: &'static str, to: Value, what: &'static str) {
+        let Some(s) = &self.session else { return };
+        let items: Vec<String> = items.into_iter().filter(|i| s.items.contains_key(i)).collect();
+        if items.is_empty() {
+            return self.emit(Evt::Notice("You don't have permission to change these items.".into()));
+        }
+        let api = s.api.clone();
+        self.spawn(async move {
+            let mut done = vec![];
+            // Bitwarden's own server takes 500 at a time.
+            for some in items.chunks(500) {
+                let mut req = req.clone();
+                req["ids"] = json!(some);
+                if let Err(e) = api.call(Method::PUT, path, Some(&req)).await {
+                    return Done::Many { items: done, field, to, result: Err(format!("Not all of them were {what}. {e}")) };
+                }
+                done.extend_from_slice(some);
+            }
+            let n = done.len();
+            Done::Many { items: done, field, to, result: Ok(if n == 1 { format!("1 item {what}") } else { format!("{n} items {what}") }) }
+        });
+    }
+
+    fn file<F>(&self, item: String, work: impl FnOnce(Arc<Api>, Item) -> F)
+    where F: std::future::Future<Output = Result<(Option<Value>, String), String>> + Send + 'static {
+        let Some(s) = &self.session else { return };
+        let Some(i) = s.items.get(&item).cloned() else { return };
+        let work = work(s.api.clone(), i);
+        self.spawn(async move {
+            match work.await {
+                Ok((now, say)) => Done::File { item, now, result: Ok(say) },
+                Err(e) => Done::File { item, now: None, result: Err(e) },
+            }
+        });
+    }
+
+    fn backup(&self, path: std::path::PathBuf, master: Secret, password: Secret, shared: bool) {
+        let Some(s) = &self.session else { return };
+        // Organizations can turn exports off for their members, but not for the
+        // people who run them.
+        let runs = |org: Option<&str>| model::list(&s.profile, "organizations").iter()
+            .any(|o| model::text(o, "id") == org && model::get(o, "type").as_u64().is_some_and(|t| t <= 1));
+        if s.policies.iter().any(|p| model::get(p, "type").as_u64() == Some(10) && model::get(p, "enabled").as_bool() == Some(true) && !runs(model::text(p, "organizationId"))) {
+            return self.emit(Evt::BackedUp(Err("Your organization doesn't allow exporting the vault.".into())));
+        }
+        let (account, items, tree) = (s.account.clone(), s.items.values().cloned().collect::<Vec<_>>(), s.tree.clone());
+        self.spawn(async move {
+            Done::BackedUp(blocking(move || {
+                open_user_key(&master, &account).map_err(|e| match e {
+                    CryptoError::BadMac => "That master password isn't right.".to_string(),
+                    e => e.to_string(),
+                })?;
+                let c = backup::save(&path, &items, &tree, &password, shared)?;
+                let mut say = format!("Backup saved and checked: {}.", if c.saved == 1 { "1 item".into() } else { format!("{} items", c.saved) });
+                if c.skipped > 0 {
+                    say.push_str(&format!(" {} couldn't be read and were left out.", c.skipped));
+                }
+                if c.with_files > 0 {
+                    say.push_str(&format!(" Files on {} of them aren't included.", c.with_files));
+                }
+                Ok(say)
+            }).await)
+        });
+    }
+
     fn save(&mut self, draft: Draft) {
         match self.prepare_save(&draft) {
             Ok(call) => self.spawn(async move { Done::Saved(call.await, "Saved") }),
@@ -1210,7 +1594,7 @@ fn flush(store: &Store, s: &mut Session) {
         }
     }
     if std::mem::take(&mut s.dirty) {
-        let v = json!({ "profile": s.profile, "folders": s.folders, "collections": s.collections, "sends": s.sends, "ciphers": s.items.values().map(|i| &*i.raw).collect::<Vec<_>>() });
+        let v = json!({ "profile": s.profile, "folders": s.folders, "collections": s.collections, "sends": s.sends, "policies": s.policies, "ciphers": s.items.values().map(|i| &*i.raw).collect::<Vec<_>>() });
         let _ = store.save_vault(&s.account.id(), &v);
     }
 }
@@ -1244,12 +1628,12 @@ fn sign(item: Item, data: Vec<u8>, flags: u32, reply: oneshot::Sender<Vec<u8>>) 
 
 /// The user's folders and the organizations' shared ones, ready to show.
 fn read_folders(s: &Session) -> Vec<Folder> {
-    let folder = |v: &Value, name: String, org| Some(Folder {
-        id: model::text(v, "id")?.to_owned(), label: name.clone(), name, org, depth: 0, writable: !model::get(v, "readOnly").as_bool().unwrap_or(false),
+    let folder = |v: &Value, name: String, org, (manage, removable)| Some(Folder {
+        id: model::text(v, "id")?.to_owned(), label: name.clone(), name, org, depth: 0, writable: !model::get(v, "readOnly").as_bool().unwrap_or(false), manage, removable,
     });
     let unreadable = || "Name can't be read".to_owned();
     let mut all: Vec<Folder> = s.folders.iter()
-        .filter_map(|f| folder(f, model::text(f, "name").and_then(|n| s.keys.user.decrypt_str(n).ok()).map_or_else(unreadable, |n| n.to_string()), None))
+        .filter_map(|f| folder(f, model::text(f, "name").and_then(|n| s.keys.user.decrypt_str(n).ok()).map_or_else(unreadable, |n| n.to_string()), None, (true, true)))
         .collect();
     let orgs: HashMap<&str, &str> = model::list(&s.profile, "organizations").iter()
         .filter_map(|o| Some((model::text(o, "id")?, model::text(o, "name").unwrap_or("Organization")))).collect();
@@ -1259,7 +1643,8 @@ fn read_folders(s: &Session) -> Vec<Folder> {
             // A personal space inside the organization is named after its owner.
             .filter(|n| !n.is_empty()).or_else(|| model::text(c, "defaultUserCollectionEmail").map(String::from))
             .unwrap_or_else(unreadable);
-        folder(c, name, Some((org.to_owned(), orgs.get(org).copied().unwrap_or("Organization").to_owned())))
+        let rights = shared::find(&s.profile, org).map_or((false, false), |o| shared::rights(o, c));
+        folder(c, name, Some((org.to_owned(), orgs.get(org).copied().unwrap_or("Organization").to_owned())), rights)
     }));
     model::arrange(all)
 }

@@ -22,7 +22,9 @@ pub struct Mock {
     pub folders: Mutex<Vec<Value>>,
     pub private: String,
     pub orgs: Vec<Value>,
-    pub collections: Vec<Value>,
+    pub collections: Mutex<Vec<Value>>,
+    /// Leave out who can use a shared folder, as for members who may not know.
+    pub coy: Mutex<bool>,
     pub org_key: SymKey,
     pub sends: Mutex<Vec<Value>>,
     /// The last file uploaded, exactly as received.
@@ -51,7 +53,9 @@ impl Mock {
         let pair = rsa::RsaPrivateKey::new(&mut rng, 2048).unwrap();
         let org_key = SymKey::generate();
         let wrapped_org = pair.to_public_key().encrypt(&mut rng, rsa::Oaep::new::<sha1::Sha1>(), &org_key.to_bytes()).unwrap();
-        let collection = |id: &str, n: &str| json!({"id": id, "organizationId": "o1", "name": org_key.encrypt(n.as_bytes())});
+        let access = |id: &str, manage: bool| json!({"id": id, "readOnly": !manage, "hidePasswords": false, "manage": manage});
+        let collection = |id: &str, n: &str| json!({"id": id, "organizationId": "o1", "name": org_key.encrypt(n.as_bytes()), "externalId": format!("ext-{id}"),
+            "readOnly": false, "hidePasswords": false, "manage": id != "c4", "groups": [access("g1", false)], "users": [access("m-sam", true), access("m-ana", false)]});
         let folder = |id: &str, n: &str| json!({"id": id, "name": user.encrypt(n.as_bytes())});
         let m = Arc::new(Mock {
             wrapped: mk.stretch().encrypt(&user.to_bytes()),
@@ -61,8 +65,9 @@ impl Mock {
             sends: Default::default(),
             upload: Default::default(),
             private: user.encrypt(pair.to_pkcs8_der().unwrap().as_bytes()),
-            orgs: vec![json!({"id": "o1", "name": "Northquay", "key": format!("4.{}", base64::engine::general_purpose::STANDARD.encode(wrapped_org))})],
-            collections: vec![collection("c3", "Clients/Harbour/Email"), collection("c1", "Clients"), collection("c2", "Clients/Harbour"), collection("c4", "Internal")],
+            orgs: vec![json!({"id": "o1", "name": "Northquay", "type": 2, "organizationUserId": "m-sam", "key": format!("4.{}", base64::engine::general_purpose::STANDARD.encode(wrapped_org))})],
+            collections: Mutex::new(vec![collection("c3", "Clients/Harbour/Email"), collection("c1", "Clients"), collection("c2", "Clients/Harbour"), collection("c4", "Internal")]),
+            coy: Default::default(),
             org_key,
             folders: Mutex::new(vec![folder("f1", "Work"), folder("f2", "Home")]),
             revision: Mutex::new(1),
@@ -200,6 +205,18 @@ async fn serve(m: Arc<Mock>, mut s: TcpStream) {
         let _ = s.write_all(&icon).await;
         return;
     }
+    if let Some(_id) = path.strip_prefix("/files/") {
+        // What was uploaded last, out of its multipart wrapping, as storage would.
+        let up = m.upload.lock().unwrap().clone();
+        let find = |from: usize, w: &[u8]| up[from..].windows(w.len()).position(|x| x == w).map(|p| p + from).unwrap();
+        let start = find(0, b"\r\n\r\n") + 4;
+        let mark = &up[..find(0, b"\r\n")];
+        let end = find(start, &[b"\r\n", mark].concat());
+        assert!(!head.to_lowercase().contains("authorization"), "storage gets no token");
+        let _ = s.write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", end - start).as_bytes()).await;
+        let _ = s.write_all(&up[start..end]).await;
+        return;
+    }
     let (status, v) = route(&m, method, path, &head, &body);
     let out = if v.is_null() { String::new() } else { v.to_string() };
     let _ = s.write_all(format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}", out.len()).as_bytes()).await;
@@ -260,7 +277,7 @@ fn route(m: &Mock, method: &str, path: &str, head: &str, body: &str) -> (u16, Va
     match (method, path) {
         ("GET", p) if p.starts_with("/api/sync") => (200, json!({
             "profile": {"id": "u1", "email": EMAIL, "privateKey": m.private, "organizations": m.orgs},
-            "folders": *m.folders.lock().unwrap(), "collections": m.collections, "sends": *m.sends.lock().unwrap(), "ciphers": m.ciphers.lock().unwrap().values().collect::<Vec<_>>(),
+            "folders": *m.folders.lock().unwrap(), "collections": m.collections.lock().unwrap().iter().map(plain).collect::<Vec<_>>(), "sends": *m.sends.lock().unwrap(), "ciphers": m.ciphers.lock().unwrap().values().collect::<Vec<_>>(),
         })),
         ("POST", "/api/sends" | "/api/sends/file/v2") => {
             let mut c: Value = serde_json::from_str(body).unwrap();
@@ -279,12 +296,95 @@ fn route(m: &Mock, method: &str, path: &str, head: &str, body: &str) -> (u16, Va
             m.sends.lock().unwrap().retain(|x| !p.ends_with(x["id"].as_str().unwrap()));
             (200, Value::Null)
         }
+        (_, p) if p.starts_with("/api/organizations/o1/collections") => {
+            let at = p.split('/').nth(5).unwrap_or("").to_owned();
+            let mut all = m.collections.lock().unwrap();
+            let n = all.iter().position(|c| c["id"] == at);
+            match (method, n) {
+                ("POST", None) => {
+                    let mut c: Value = serde_json::from_str(body).unwrap();
+                    assert!(c["users"].as_array().unwrap().iter().any(|u| u["manage"] == true));
+                    c["id"] = json!(uuid::Uuid::new_v4().to_string());
+                    c["organizationId"] = json!("o1");
+                    c["manage"] = json!(true);
+                    all.push(c.clone());
+                    (200, plain(&c))
+                }
+                // Not told apart, as on the real server.
+                (_, None) => (404, json!({"message": "Resource not found."})),
+                ("GET", Some(n)) => (200, if *m.coy.lock().unwrap() { plain(&all[n]) } else { all[n].clone() }),
+                (_, Some(n)) if all[n]["manage"] != true => (404, json!({"message": "Resource not found."})),
+                ("PUT", Some(n)) => {
+                    // Everything sent takes the place of what was there.
+                    let r: Value = serde_json::from_str(body).unwrap();
+                    for k in ["name", "externalId", "groups", "users"] {
+                        all[n][k] = r[k].clone();
+                    }
+                    (200, all[n].clone())
+                }
+                (_, Some(n)) => {
+                    all.remove(n);
+                    let mut c = m.ciphers.lock().unwrap();
+                    c.values_mut().for_each(|c| if let Some(a) = c["collectionIds"].as_array_mut() { a.retain(|x| *x != at) });
+                    // Items in no folder are out of a member's sight.
+                    c.retain(|_, c| c["organizationId"].is_null() || c["collectionIds"] != json!([]));
+                    (200, Value::Null)
+                }
+            }
+        }
+        ("PUT", p) if p.ends_with("/collections_v2") && stored.is_some() => {
+            let mut c = stored.unwrap();
+            c["collectionIds"] = serde_json::from_str::<Value>(body).unwrap()["collectionIds"].clone();
+            (200, json!({"unavailable": false, "cipher": m.put(c, Some(device))}))
+        }
         ("GET", "/api/accounts/revision-date") => (200, json!(*m.revision.lock().unwrap())),
         ("POST", "/api/folders") => {
             let mut f: Value = serde_json::from_str(body).unwrap();
             f["id"] = json!(uuid::Uuid::new_v4().to_string());
             m.folders.lock().unwrap().push(f.clone());
             (200, f)
+        }
+        ("PUT", p) if p.starts_with("/api/folders/") => {
+            let mut f: Value = serde_json::from_str(body).unwrap();
+            f["id"] = json!(p.rsplit('/').next().unwrap());
+            let mut all = m.folders.lock().unwrap();
+            all.retain(|x| x["id"] != f["id"]);
+            all.push(f.clone());
+            (200, f)
+        }
+        ("DELETE", p) if p.starts_with("/api/folders/") => {
+            let id = json!(p.rsplit('/').next().unwrap());
+            m.folders.lock().unwrap().retain(|x| x["id"] != id);
+            m.ciphers.lock().unwrap().values_mut().filter(|c| c["folderId"] == id).for_each(|c| c["folderId"] = Value::Null);
+            (200, Value::Null)
+        }
+        ("PUT", "/api/ciphers/move" | "/api/ciphers/delete") => {
+            let r: Value = serde_json::from_str(body).unwrap();
+            for i in r["ids"].as_array().unwrap() {
+                let mut c = m.ciphers.lock().unwrap()[i.as_str().unwrap()].clone();
+                if path.ends_with("move") { c["folderId"] = r["folderId"].clone() } else { c["deletedDate"] = json!("2026-01-02T00:00:00Z") }
+                m.put(c, Some(device));
+            }
+            (200, Value::Null)
+        }
+        (_, p) if p.contains("/attachment/") && stored.is_some() => {
+            let (mut c, file) = (stored.unwrap(), p.rsplit('/').next().unwrap().to_owned());
+            match method {
+                "POST" if file == "v2" => {
+                    let r: Value = serde_json::from_str(body).unwrap();
+                    let new = json!({"id": "file1", "fileName": r["fileName"], "key": r["key"], "size": r["fileSize"].to_string()});
+                    c["attachments"] = json!([new]);
+                    m.put(c, Some(device));
+                    (200, json!({"attachmentId": "file1", "url": "x", "fileUploadType": 0}))
+                }
+                "POST" => (200, Value::Null),
+                "GET" => (200, json!({"id": file, "url": format!("{}/files/{file}", m.url())})),
+                _ => {
+                    c["attachments"] = Value::Null;
+                    m.put(c, Some(device));
+                    (200, json!({}))
+                }
+            }
         }
         ("POST", "/api/ciphers/create") => {
             let r: Value = serde_json::from_str(body).unwrap();
@@ -322,6 +422,15 @@ fn route(m: &Mock, method: &str, path: &str, head: &str, body: &str) -> (u16, Va
     }
 }
 
+/// A shared folder without who can use it.
+fn plain(c: &Value) -> Value {
+    let mut c = c.clone();
+    for k in ["groups", "users"] {
+        c.as_object_mut().unwrap().remove(k);
+    }
+    c
+}
+
 /// Pages for trying the browser extension.
 fn demo_page(path: &str) -> String {
     let form = "<form><p><label>Username <input name=user autocomplete=username></label><p><label>Password <input name=pass type=password></label><p><button type=button>Log in</button></form>";
@@ -330,6 +439,21 @@ fn demo_page(path: &str) -> String {
         "welcome" => "<p>Signed in.</p>".into(),
         "iam" => "<form action='/demo/login?welcome' method=post><div><div>ACCOUNT ID / ALIAS</div><input name=domainAcct></div><div><div>USERNAME</div><input name=iamUser></div><div><div>PASSWORD</div><input name=pass type=password></div><button>Log in</button></form>".into(),
         "signup" => "<form><input name=email type=email><input id=a type=password autocomplete=new-password><input id=b type=password autocomplete=new-password></form>".into(),
+        // Making an account for someone else: one unmarked password box.
+        "adduser" => "<h2>Set up the basics</h2><main><p><label>First name <input name=first></label><p><label>Last name <input name=last></label><p><label>Display name <input name=display></label>\
+<p><label>Username <input name=user></label> <label>Domains <input name=domain value=example.com></label><p><label><input type=checkbox> Automatically create a password</label>\
+<div><p>Passwords must be between 8 and 256 characters and use a combination of at least three of the following: letters, numbers and symbols.</p><label>Password <input name=pass type=password></label></div><p><button type=button>Next</button></main>".into(),
+        // Like Microsoft's page for adding a user: no form, labels apart from
+        // their boxes, a sign-in button elsewhere, and a box that can show itself.
+        "admin" => "<header><button type=button>Sign in as another admin</button></header><div role=main><h1>Set up the basics</h1>\
+<div><label id=l1 for=TextField1>First name</label><div><div><input id=TextField1 type=text aria-labelledby=l1></div></div></div>\
+<div><label id=l2 for=TextField2>Display name<span> *</span></label><div><div><input id=TextField2 type=text aria-labelledby=l2></div></div></div>\
+<div><label id=l3 for=TextField3>Username<span> *</span></label><div><div><input id=TextField3 type=text aria-labelledby=l3></div></div></div>\
+<div role=combobox><label>Domains</label><div><input role=combobox value=arbutus.example readonly></div></div><label><input type=checkbox>Automatically create a password</label>\
+<div><span>Passwords must be between 8 and 256 characters and use a combination of at least three of the following: uppercase letters, lowercase letters, numbers, and symbols.</span>\
+<div><label id=l4 for=TextField4>Password<span> *</span></label><div><div><input id=TextField4 type=password aria-labelledby=l4><span>Weak</span><button type=button id=eye aria-label='Show password' onclick='TextField4.type=TextField4.type==`text`?`password`:`text`'>o</button></div></div>\
+<div role=alert>This password isn't strong enough.</div></div></div><label><input type=checkbox>Require this user to change their password when they first sign in</label><button type=button>Next</button></div>".into(),
+        "join" => "<form><input name=email type=email placeholder=Email><input name=pass type=password placeholder=Password><button type=button>Create account</button></form>".into(),
         "steps" => "<form><input name=user autocomplete=username></form>".into(),
         "passkey" => "<form><p><label>Username <input name=user autocomplete='username webauthn'></label><p><label>Password <input name=pass type=password></label>\
 <p><button type=button id=make>Create a passkey</button> <button type=button id=use>Sign in with a passkey</button></form><pre id=out></pre><script>\

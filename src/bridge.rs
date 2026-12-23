@@ -7,6 +7,9 @@
 //! filling is limited to logins saved for the page's own address; the
 //! extension's window can search and edit the whole vault. Items that ask for
 //! the master password are never sent to the browser.
+//!
+//! An approved browser can also unlock the app, by passing on the master password
+//! as it is typed. It isn't kept anywhere on the way. A setting turns this off.
 
 use reqwest::Url;
 use crate::util::Recipe;
@@ -20,6 +23,8 @@ use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt}, sync::{mps
 pub const HOST: &str = "com.cryptarch.bridge";
 /// Fixed by the public key in extension/manifest.json.
 pub const EXTENSION_ID: &str = "ahpojdmgcbcpgkhagmikenlmmdjjcige";
+/// Set in tools/firefox.py, which makes the Firefox version.
+pub const FIREFOX_ID: &str = "cryptarch@gwimbly03.github.io";
 pub const MAX_MESSAGE: usize = 1024 * 1024 - 1;
 
 #[derive(Deserialize, Default)]
@@ -245,47 +250,70 @@ pub fn register(data: &Path) -> Result<(), String> {
         .filter(|e| e.exists())
         .map(crate::platform::stable_path)
         .ok_or("cryptarch-bridge is missing. Keep it in the same folder as Cryptarch.")?;
-    let manifest = serde_json::json!({
-        "name": HOST, "description": "Cryptarch browser link", "path": exe, "type": "stdio",
-        "allowed_origins": [format!("chrome-extension://{EXTENSION_ID}/")],
-    });
-    let file = data.join(format!("{HOST}.json"));
-    let text = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-    std::fs::write(&file, &text).map_err(|e| format!("Couldn't write the browser link file: {e}"))?;
-    install(&file, &text)
+    // Firefox names the extension differently, and each refuses the other's file.
+    let mut done = false;
+    for (firefox, name, who, id) in [
+        (false, format!("{HOST}.json"), "allowed_origins", format!("chrome-extension://{EXTENSION_ID}/")),
+        (true, format!("{HOST}.firefox.json"), "allowed_extensions", FIREFOX_ID.to_owned()),
+    ] {
+        let manifest = serde_json::json!({ "name": HOST, "description": "Cryptarch browser link", "path": exe, "type": "stdio", who: [id] });
+        let file = data.join(name);
+        let text = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+        std::fs::write(&file, &text).map_err(|e| format!("Couldn't write the browser link file: {e}"))?;
+        done |= install(&file, &text, firefox);
+    }
+    done.then_some(()).ok_or(if cfg!(windows) { "Windows didn't let Cryptarch register with your browsers.".into() } else { "No supported browser found.".into() })
 }
 
 #[cfg(windows)]
-fn install(file: &Path, _: &[u8]) -> Result<(), String> {
+fn install(file: &Path, _: &[u8], firefox: bool) -> bool {
     let user = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    let browsers: &[&str] = if firefox { &["Mozilla"] } else { &["Google\\Chrome", "Chromium", "Microsoft\\Edge", "BraveSoftware\\Brave-Browser"] };
     let mut done = false;
-    for browser in ["Google\\Chrome", "Chromium", "Microsoft\\Edge", "BraveSoftware\\Brave-Browser"] {
+    for browser in browsers {
         // Registered under the app's former name.
         let _ = user.delete_subkey_all(format!("Software\\{browser}\\NativeMessagingHosts\\com.flintkey.bridge"));
         done |= user.create_subkey(format!("Software\\{browser}\\NativeMessagingHosts\\{HOST}"))
             .and_then(|(k, _)| k.set_value("", &file.to_string_lossy().as_ref())).is_ok();
     }
-    done.then_some(()).ok_or("Windows didn't let Cryptarch register with your browsers.".into())
+    done
 }
 
 #[cfg(not(windows))]
-fn install(_: &Path, text: &[u8]) -> Result<(), String> {
-    let config = dirs::config_dir().ok_or("No settings folder found.")?;
+fn install(_: &Path, text: &[u8], firefox: bool) -> bool {
+    let (config, home) = (dirs::config_dir().unwrap_or_default(), dirs::home_dir().unwrap_or_default());
+    // (a folder that is there when the browser is, where the file goes in it)
+    let places: Vec<(PathBuf, &str)> = if firefox {
+        vec![(home.join(".mozilla"), "native-messaging-hosts"), (config.join("mozilla"), "native-messaging-hosts"),
+            (config.join("Mozilla"), "NativeMessagingHosts")]
+    } else {
+        ["google-chrome", "chromium", "microsoft-edge", "BraveSoftware/Brave-Browser", "Google/Chrome", "Chromium", "Microsoft Edge"]
+            .iter().map(|b| (config.join(b), "NativeMessagingHosts")).collect()
+    };
     let mut done = false;
-    for b in ["google-chrome", "chromium", "microsoft-edge", "BraveSoftware/Brave-Browser",
-        "Google/Chrome", "Chromium", "Microsoft Edge"] {
-        let dir = config.join(b);
+    for (dir, name) in places {
         if dir.is_dir() {
-            let hosts = dir.join("NativeMessagingHosts");
+            let hosts = dir.join(name);
             done |= std::fs::create_dir_all(&hosts).and_then(|_| std::fs::write(hosts.join(format!("{HOST}.json")), text)).is_ok();
         }
     }
-    done.then_some(()).ok_or("No supported browser found.".into())
+    done
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The ids are repeated in files the compiler doesn't see.
+    #[test]
+    fn extension_ids_match() {
+        assert!(include_str!("../tools/firefox.py").contains(&format!("\"{FIREFOX_ID}\"")));
+        let m: Value = serde_json::from_str(include_str!("../extension/manifest.json")).unwrap();
+        use base64::Engine;
+        let key = base64::engine::general_purpose::STANDARD.decode(m["key"].as_str().unwrap()).unwrap();
+        let id: String = Sha256::digest(key)[..16].iter().flat_map(|b| [b >> 4, b & 15]).map(|n| (b'a' + n) as char).collect();
+        assert_eq!(id, EXTENSION_ID);
+    }
+
     #[test]
     fn logins_only_go_to_their_own_site() {
         let m = |saved: &str, rule: Option<i64>, page: &str| matches(saved, rule, &Url::parse(page).unwrap());

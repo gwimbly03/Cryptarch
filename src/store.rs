@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs, io, io::Write, path::PathBuf};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// The account last used; the others are in `Store::accounts`.
@@ -19,6 +19,8 @@ pub struct Settings {
     pub clear_seconds: u64,
     /// Fingerprints of the browsers allowed to ask for logins.
     pub browsers: Vec<String>,
+    /// Approved browsers may pass on the master password to unlock.
+    pub browser_unlock: bool,
     /// Closing the window leaves the app running for the browser and shortcut.
     pub keep_running: bool,
     /// Global quick-search shortcut, such as `ctrl+alt+Space`; empty for none.
@@ -41,7 +43,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             server: String::new(), email: String::new(), device_id: String::new(),
-            lock_minutes: 15, clear_seconds: 30, browsers: vec![], keep_running: true,
+            lock_minutes: 15, clear_seconds: 30, browsers: vec![], browser_unlock: true, keep_running: true,
             shortcut: "ctrl+alt+Space".into(), ssh_agent: false, ssh_ask: true, recipe: Recipe::default(), 
             theme: if cfg!(target_os = "linux") { "shell" } else { "dark" }.into(), tree: true, icons: true, passkeys: true,
         }
@@ -143,6 +145,16 @@ impl Store {
     }
     pub fn save_vault(&self, id: &str, v: &Value) -> io::Result<()> {
         self.write(&format!("accounts/{id}/vault.json"), v)
+    }
+    /// Generated passwords, encrypted.
+    pub fn made(&self, id: &str) -> Option<String> {
+        self.read(&format!("accounts/{id}/generated.json"))
+    }
+    pub fn save_made(&self, id: &str, v: &str) -> io::Result<()> {
+        self.write(&format!("accounts/{id}/generated.json"), &v)
+    }
+    pub fn forget_made(&self, id: &str) {
+        let _ = fs::remove_file(self.home(id).join("generated.json"));
     }
     pub fn forget_account(&self, id: &str) {
         let _ = fs::remove_dir_all(self.home(id));
