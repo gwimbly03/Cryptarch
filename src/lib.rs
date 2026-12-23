@@ -14,6 +14,7 @@ pub mod palette;
 pub mod passkey;
 pub mod platform;
 pub mod push;
+pub mod relay;
 pub mod search;
 pub mod send;
 pub mod shared;

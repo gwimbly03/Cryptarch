@@ -3,8 +3,10 @@
 //!
 //! The app outlives its window: this thread opens a window when one is wanted
 //! and waits in between, while the engine, tray and shortcut run on their own.
+//!
+//! Browsers start the same program to reach the app; see `relay`.
 
-use cryptarch::{bridge, platform::{Hub, Signal}, store::Store, ui::{App, Window}};
+use cryptarch::{bridge, platform::{Hub, Signal}, relay, store::Store, ui::{App, Window}};
 use eframe::egui;
 use std::{cell::RefCell, rc::Rc};
 
@@ -20,12 +22,17 @@ impl eframe::App for Shell {
 }
 
 fn main() -> eframe::Result {
+    if relay::wanted(std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned())) {
+        relay::run();
+        return Ok(());
+    }
     let has = |flag: &str| std::env::args().skip(1).any(|a| a == flag);
     let (background, quick) = (has("--background"), has("--quick"));
     // One copy at a time: hand the request to the one already running.
     if bridge::poke(Store::open().dir(), if quick { "quick" } else if background { "ping" } else { "show" }) {
         return Ok(());
     }
+    bridge::mend(Store::open().dir());
     cryptarch::ui::watch_colors();
     let (hub, signals) = Hub::new();
     if !background {

@@ -1,8 +1,8 @@
 //! The link between the browser extension and the app.
 //!
-//! browser <-stdin/stdout-> cryptarch-bridge <-local pipe-> this module
+//! browser <-stdin/stdout-> `relay` in a second copy <-local pipe-> this module
 //!
-//! The browser only starts the bridge for our extension's id. The app answers
+//! The browser only starts that copy for our extension's id. The app answers
 //! only browsers the user has approved, and only while unlocked. Automatic
 //! filling is limited to logins saved for the page's own address; the
 //! extension's window can search and edit the whole vault. Items that ask for
@@ -243,13 +243,22 @@ fn base(host: &str) -> &str {
     }
 }
 
-/// Tell installed browsers where the bridge program is.
+/// Browsers keep the path they were given. Give them the new one when the program
+/// there is gone, as after moving the folder, or is the separate one that versions
+/// up to 0.10.0 came with. Does nothing unless they were set up before.
+pub fn mend(data: &Path) {
+    let old = std::fs::read(data.join(format!("{HOST}.json"))).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let Some(old) = old.and_then(|v| v["path"].as_str().map(PathBuf::from)) else { return };
+    if !old.exists() || old.file_stem().is_some_and(|n| n == "cryptarch-bridge") {
+        let _ = register(data);
+    }
+}
+
+/// Tell installed browsers where this program is.
 pub fn register(data: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().ok()
-        .map(|e| e.with_file_name(if cfg!(windows) { "cryptarch-bridge.exe" } else { "cryptarch-bridge" }))
-        .filter(|e| e.exists())
         .map(crate::platform::stable_path)
-        .ok_or("cryptarch-bridge is missing. Keep it in the same folder as Cryptarch.")?;
+        .ok_or("Cryptarch can't tell where it is installed.")?;
     // Firefox names the extension differently, and each refuses the other's file.
     let mut done = false;
     for (firefox, name, who, id) in [

@@ -12,7 +12,9 @@ if [ "${1:-}" = "--remove" ]; then
     exit 0
 fi
 mkdir -p "$bin" "$data/applications" "$data/icons/hicolor/256x256/apps" "$data/cryptarch-extension"
-install -m755 cryptarch cryptarch-bridge "$bin/"
+install -m755 cryptarch "$bin/"
+# Part of cryptarch itself since 0.10.1.
+rm -f "$bin/cryptarch-bridge"
 sed "s|^Exec=cryptarch|Exec=\"$bin/cryptarch\"|" cryptarch.desktop > "$data/applications/cryptarch.desktop"
 install -m644 cryptarch.png "$data/icons/hicolor/256x256/apps/"
 cp -r extension/. "$data/cryptarch-extension/"

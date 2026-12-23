@@ -149,14 +149,14 @@ async fn polling_covers_servers_without_live_updates() {
     assert_eq!(vault(&h).len(), 1);
 }
 
-/// Talk to the app the way the browser does, through the real bridge program.
+/// Talk to the app the way the browser does, through the real program.
 struct Browser {
     child: std::process::Child,
     token: String,
 }
 impl Browser {
     fn new(data: &std::path::Path) -> Self {
-        let child = std::process::Command::new(env!("CARGO_BIN_EXE_cryptarch-bridge")).env("CRYPTARCH_DATA", data)
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_cryptarch")).arg("chrome-extension://ahpojdmgcbcpgkhagmikenlmmdjjcige/").env("CRYPTARCH_DATA", data)
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
         Browser { child, token: "t".repeat(64) }
     }

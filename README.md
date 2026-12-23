@@ -159,8 +159,9 @@ In Firefox, do step 1 and then add `cryptarch-firefox.xpi`, made by
   [addons.mozilla.org](https://addons.mozilla.org/developers/) as an unlisted add-on, which
   is free, and install the signed file you get back.
 
-Keep the `cryptarch` and `cryptarch-bridge` programs in the same folder. If you move the
-folder, do steps 1 and 3 again. After an update, the extension restarts
+The browser starts a second copy of `cryptarch`, without a window, to reach the app; it is
+normal to see it running. If you move the folder, start Cryptarch once so browsers find it
+again, and repeat step 3. After an update, the extension restarts
 itself the first time you open it. Pages that are already open get the new version too.
 
 The extension's window (Alt+Shift+F) can search, show, copy, add, edit, delete and
@@ -335,7 +336,7 @@ Install Rust from https://rustup.rs, then:
 
     cargo build --release
 
-The programs are `cryptarch` and `cryptarch-bridge` in `target/release`. On Linux this also
+The program is `cryptarch` in `target/release`. On Linux this also
 needs `pkg-config` and the OpenSSL headers (`libssl-dev` or `openssl-devel`).
 
 A Linux build that runs on other distributions, with
@@ -393,7 +394,7 @@ The programs then wait in a draft under **Releases** until you publish it.
 | `flake.nix`, `nix/` | Nix package |
 | `linux/` | Linux installer and menu entry |
 | `src/search.rs` | Fuzzy search |
-| `src/bridge.rs`, `src/bin/cryptarch-bridge.rs` | Browser link |
+| `src/bridge.rs`, `src/relay.rs` | Browser link: the app's side, and the browser's |
 | `extension/`, `tools/firefox.py` | Browser extension, and its Firefox version |
 | `.github/workflows/rust.yml` | Tests and builds on GitHub |
 | `src/push.rs` | Live updates |
