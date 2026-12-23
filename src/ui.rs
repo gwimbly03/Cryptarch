@@ -12,6 +12,7 @@ use crate::{
     platform::{self, Desk, Hub, Signal},
     search::{Finder, Marks},
     store::{Settings, Store},
+    update::{self, State, Updater},
     util::{self, Recipe, Style, Totp},
 };
 use eframe::egui::{self, vec2, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Margin, Modifiers, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui};
@@ -453,6 +454,9 @@ pub struct App {
     show_settings: bool,
     /// A browser asking to connect: (code, fingerprint).
     pairing: Option<(String, String)>,
+    updates: Option<Updater>,
+    /// Start the version just installed after quitting.
+    restart: bool,
     flash: HashMap<String, Instant>,
     scroll_to: bool,
     was_focused: bool,
@@ -463,6 +467,7 @@ impl App {
         let store = Store::open();
         let settings = store.settings();
         let news = hub.clone();
+        let newer = hub.clone();
         App {
             desk: Desk::start(hub.clone(), &settings.shortcut),
             hub,
@@ -484,6 +489,8 @@ impl App {
             share: None,
             picking: None,
             autostart: platform::starts_at_sign_in(),
+            updates: Updater::start(store.dir(), settings.updates, move || newer.send(Signal::News)),
+            restart: false,
             h: engine::start(store, move |_| news.send(Signal::News)),
             clip: Clipboard::new(),
             settings,
@@ -675,7 +682,48 @@ impl App {
         }
     }
 
+    /// The program to start after quitting, if an update asked for that.
+    pub fn updated(&self) -> Option<std::path::PathBuf> {
+        self.updates.as_ref().filter(|_| self.restart).map(|u| u.exe.clone())
+    }
+
+    /// What the update button says, and whether it can be clicked.
+    fn update_text(&self) -> Option<(String, bool)> {
+        Some(match &self.updates.as_ref()?.state {
+            State::Found(v) => (format!("Update to {v}"), true),
+            State::Fetching(v) => (format!("Downloading {v}…"), false),
+            State::Done(_) => ("Restart to update".into(), true),
+            _ => return None,
+        })
+    }
+
+    fn update_now(&mut self, ctx: &egui::Context) {
+        let Some(u) = &mut self.updates else { return };
+        match &u.state {
+            State::Found(v) => {
+                u.state = State::Fetching(v.clone());
+                u.ask(update::Ask::Install);
+            }
+            // Leaving would throw away what was typed.
+            State::Done(_) if self.editor.is_some() => self.say("Save or cancel your changes first."),
+            State::Done(_) if self.file_busy.is_some() || self.backup.as_ref().is_some_and(|b| b.busy) => self.say("Wait for the file to finish first."),
+            State::Done(_) => {
+                (self.restart, self.quit) = (true, true);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            _ => {}
+        }
+    }
+
     fn events(&mut self, ctx: Option<&egui::Context>) {
+        while let Some(s) = self.updates.as_ref().and_then(|u| u.rx.try_recv().ok()) {
+            if let State::Failed(e) = &s {
+                self.say(e.clone());
+            }
+            if let Some(u) = &mut self.updates {
+                u.state = s;
+            }
+        }
         while let Ok(e) = self.h.rx.try_recv() {
             match e {
                 Evt::SignedOut(why) => {
@@ -1516,12 +1564,16 @@ impl App {
             Link::Offline => (alert(), "No live updates", "Checking for changes every 20 seconds while reconnecting."),
         };
         ui.horizontal(|ui| {
+            // In line with the account's name above.
+            ui.add_space(8.0);
             let (r, _) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
             ui.painter().circle_filled(r.center(), 4.0, dot);
             ui.label(RichText::new(text).color(muted()).size(12.5));
         }).response.on_hover_text(tip);
         ui.add_space(8.0);
-        self.switcher(ui);
+        // Given its full height; laid out upwards, it would grow down over the space below.
+        let high = (ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y).max(ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), high), Layout::left_to_right(Align::Center), |ui| self.switcher(ui));
         ui.add_space(4.0);
         // One row of icons, so the folders get the room.
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::left_to_right(Align::Center), |ui| {
@@ -1544,6 +1596,13 @@ impl App {
                 self.h.send(Cmd::Lock);
             }
         });
+        if let Some((text, on)) = self.update_text() {
+            ui.add_space(4.0);
+            let size = vec2(ui.available_width(), 36.0);
+            if ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| primary(ui, &text, on)).inner {
+                self.update_now(ui.ctx());
+            }
+        }
         ui.add_space(6.0);
     }
 
@@ -3285,7 +3344,7 @@ impl App {
             }
         }
         if self.show_settings {
-            let (mut close, mut backup) = (false, false);
+            let (mut close, mut backup, mut install) = (false, false, false);
             let before = self.settings.clone();
             let r = egui::Modal::new("settings".into()).frame(egui::Frame::window(&ctx.style()).inner_margin(20)).show(ctx, |ui| {
                 ui.set_width(400.0);
@@ -3346,6 +3405,25 @@ impl App {
                         .on_hover_text("You can then type your master password in the extension. Turn this off to only ever type it here.");
                     label(ui, "Backup");
                     backup = ui.button("Back up vault").on_hover_text("Save an encrypted copy of everything in this account to a file.").clicked();
+                    label(ui, "Updates");
+                    ui.label(format!("This is Cryptarch {}.", update::VERSION));
+                    let button = self.update_text();
+                    if let Some(u) = &self.updates {
+                        ui.checkbox(&mut self.settings.updates, "Look for new versions")
+                            .on_hover_text("Asks GitHub every few hours. Nothing is installed until you say so.");
+                        ui.horizontal(|ui| {
+                            if let Some((text, on)) = button {
+                                install = ui.add_enabled(on, egui::Button::new(text)).clicked();
+                            } else if ui.add_enabled(u.state != State::Checking, egui::Button::new("Check now")).clicked() {
+                                u.ask(update::Ask::Check);
+                            }
+                            match u.state {
+                                State::Checking => _ = ui.label(RichText::new("Checking…").color(muted())),
+                                State::Current => _ = ui.label(RichText::new("You have the latest version.").color(muted())),
+                                _ => {}
+                            }
+                        });
+                    }
                     label(ui, "SSH keys");
                     ui.checkbox(&mut self.settings.ssh_agent, "Let ssh and git use the SSH keys in my vault");
                     if self.settings.ssh_agent {
@@ -3369,6 +3447,9 @@ impl App {
             if before.shortcut != s.shortcut {
                 self.desk.set_shortcut(&s.shortcut);
             }
+            if let Some(u) = self.updates.as_ref().filter(|_| before.updates != s.updates) {
+                u.ask(update::Ask::Automatic(s.updates));
+            }
             // All of them, so a new setting can't be forgotten here.
             if before != *s {
                 self.save_settings();
@@ -3376,6 +3457,9 @@ impl App {
             if backup {
                 self.backup = Some(BackupForm::default());
                 self.focus = true;
+            }
+            if install {
+                self.update_now(ctx);
             }
             if close || backup || r.should_close() {
                 self.show_settings = false;

@@ -56,6 +56,17 @@ you sign in. Starting it again opens the copy that is already running.
 - If a server has live updates switched off, it checks every 20 seconds and
   whenever you switch back to the window.
 
+## Updates
+
+On Windows, and on Linux after `install.sh`, Cryptarch asks GitHub every few hours whether
+there is a new version. If so, an update button appears above the icons at the bottom left.
+Click it to download, and again to restart into the new version. You can also check, or turn
+this off, in Settings. Nothing about your vault is sent.
+
+Updates are signed, and Cryptarch refuses one that isn't signed with its maker's key. On
+Windows the browser extension's folder is not updated; replace its files from
+`cryptarch-chrome.zip` yourself.
+
 ## Keys
 
 | Key | Action |
@@ -145,8 +156,10 @@ Works in Chrome, Brave, Edge and other Chromium browsers, and in Firefox 140 or 
 1. In Cryptarch, open Settings and choose **Set up** under Browser extension.
 2. In the browser, open the extensions page (`brave://extensions`,
    `chrome://extensions` or `edge://extensions`) and turn on **Developer mode**.
-3. Choose **Load unpacked** and pick the `extension` folder. After `install.sh` on Linux
-   that is `~/.local/share/cryptarch-extension`.
+3. Choose **Load unpacked** and pick the `extension` folder. On Windows, unzip
+   `cryptarch-chrome.zip` from the release somewhere it can stay, and pick the folder
+   that has `manifest.json` in it. After `install.sh` on Linux it is
+   `~/.local/share/cryptarch-extension`.
 4. Click the Cryptarch icon, choose **Connect**, and choose **Allow** in the app if
    both show the same code.
 
@@ -364,8 +377,9 @@ strangers; this app only decrypts locally.
 
 ## Releases
 
-GitHub tests every push on Windows and Linux and packs the programs; they are at the bottom
-of the run's page under **Actions**. To release a version, raise the number and get the change
+GitHub tests every push on Windows and Linux, unless it only changes Markdown files. It packs
+the programs when the version has no release yet, or when you start the workflow by hand under
+**Actions**; they are at the bottom of the run's page. To release a version, raise the number and get the change
 onto `main`:
 
     python tools/version.py 0.11.0
@@ -373,7 +387,11 @@ onto `main`:
     git push
 
 Once everything passes on `main`, it adds the tag `v0.11.0` and publishes the packages under
-**Releases**. A push without a new number is tested and packed, but not released.
+**Releases**. A push without a new number is only tested.
+
+For the app to offer releases as updates, they have to be signed. Set that up once with
+`python tools/update.py key`, which says what to do with the key. The release job signs every
+release from then on. Copies of the app from before that have to be updated by hand.
 
 ## Layout
 
@@ -397,6 +415,7 @@ Once everything passes on `main`, it adds the tag `v0.11.0` and publishes the pa
 | `linux/` | Linux installer and menu entry |
 | `src/search.rs` | Fuzzy search |
 | `src/bridge.rs`, `src/relay.rs` | Browser link: the app's side, and the browser's |
+| `src/update.rs`, `tools/update.py`, `assets/update.pub` | Updates, and signing them |
 | `extension/`, `tools/firefox.py` | Browser extension, and its Firefox version |
 | `.github/workflows/rust.yml`, `tools/version.py` | Tests, packages and releases on GitHub |
 | `src/push.rs` | Live updates |

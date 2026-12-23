@@ -20,4 +20,5 @@ pub mod send;
 pub mod shared;
 pub mod store;
 pub mod ui;
+pub mod update;
 pub mod util;

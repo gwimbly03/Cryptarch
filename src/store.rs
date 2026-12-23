@@ -37,6 +37,8 @@ pub struct Settings {
     pub icons: bool,
     /// Show items inside their folders, in one tree.
     pub tree: bool,
+    /// Look for new versions of Cryptarch on GitHub.
+    pub updates: bool,
 }
 
 impl Default for Settings {
@@ -45,7 +47,7 @@ impl Default for Settings {
             server: String::new(), email: String::new(), device_id: String::new(),
             lock_minutes: 15, clear_seconds: 30, browsers: vec![], browser_unlock: true, keep_running: true,
             shortcut: "ctrl+alt+Space".into(), ssh_agent: false, ssh_ask: true, recipe: Recipe::default(), 
-            theme: if cfg!(target_os = "linux") { "shell" } else { "dark" }.into(), tree: true, icons: true, passkeys: true,
+            theme: if cfg!(target_os = "linux") { "shell" } else { "dark" }.into(), tree: true, icons: true, passkeys: true, updates: true,
         }
     }
 }

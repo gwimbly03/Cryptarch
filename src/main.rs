@@ -6,7 +6,7 @@
 //!
 //! Browsers start the same program to reach the app; see `relay`.
 
-use cryptarch::{bridge, platform::{Hub, Signal}, relay, store::Store, ui::{App, Window}};
+use cryptarch::{bridge, platform::{Hub, Signal}, relay, store::Store, ui::{App, Window}, update};
 use eframe::egui;
 use std::{cell::RefCell, rc::Rc};
 
@@ -28,10 +28,20 @@ fn main() -> eframe::Result {
     }
     let has = |flag: &str| std::env::args().skip(1).any(|a| a == flag);
     let (background, quick) = (has("--background"), has("--quick"));
+    if has("--updated") {
+        // The version before this one is on its way out.
+        for _ in 0..100 {
+            if !bridge::poke(Store::open().dir(), "ping") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     // One copy at a time: hand the request to the one already running.
     if bridge::poke(Store::open().dir(), if quick { "quick" } else if background { "ping" } else { "show" }) {
         return Ok(());
     }
+    update::tidy();
     bridge::mend(Store::open().dir());
     cryptarch::ui::watch_colors();
     let (hub, signals) = Hub::new();
@@ -40,7 +50,15 @@ fn main() -> eframe::Result {
     }
     let app = Rc::new(RefCell::new(App::new(hub, signals)));
     loop {
-        let Some(window) = app.borrow_mut().next() else { return Ok(()) };
+        let window = app.borrow_mut().next();
+        let Some(window) = window else {
+            let updated = app.borrow_mut().updated();
+            drop(app);
+            if let Some(exe) = updated {
+                update::restart(&exe);
+            }
+            return Ok(());
+        };
         let mut view = egui::ViewportBuilder::default().with_title("Cryptarch").with_app_id("cryptarch");
         if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/cryptarch-small.png")) {
             view = view.with_icon(icon);
