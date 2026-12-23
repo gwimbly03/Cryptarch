@@ -99,7 +99,8 @@ jobs:
           cp -r extension bundle/cryptarch/
           tar -C bundle -czf dist/cryptarch-linux-x86_64.tar.gz cryptarch
           python tools/firefox.py dist/cryptarch-firefox-unsigned.xpi
-          python -m zipfile -c dist/cryptarch-chrome.zip extension
+          # Files at the top, so the unzipped folder is the one to load.
+          (cd extension && python -m zipfile -c ../dist/cryptarch-chrome.zip *)
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: bash
@@ -120,11 +121,16 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           pattern: cryptarch-*
           merge-multiple: true
           path: dist
+      - name: Sign for the updater in the app
+        env:
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+        run: python3 tools/update.py sign dist
       - name: Publish a new version once
         env:
           GH_TOKEN: ${{ github.token }}
@@ -139,6 +145,4 @@ jobs:
             echo "::error::Tag $TAG points to a different commit. Bump the version before publishing."
             exit 1
           fi
-          gh release create "$TAG" --target "$GITHUB_SHA" --title "Cryptarch $TAG" --generate-notes \
-            dist/Cryptarch.exe dist/cryptarch-linux-x86_64.tar.gz \
-            dist/cryptarch-chrome.zip dist/cryptarch-firefox-unsigned.xpi
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "Cryptarch $TAG" --generate-notes dist/*

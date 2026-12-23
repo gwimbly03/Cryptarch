@@ -27,6 +27,8 @@ pub struct Mock {
     pub coy: Mutex<bool>,
     pub org_key: SymKey,
     pub sends: Mutex<Vec<Value>>,
+    /// Every state a changed link was in.
+    pub changes: Mutex<Vec<Value>>,
     /// The last file uploaded, exactly as received.
     pub upload: Mutex<Vec<u8>>,
     pub revision: Mutex<u64>,
@@ -63,6 +65,7 @@ impl Mock {
             two_factor: two_factor.map(Into::into),
             ciphers: Default::default(),
             sends: Default::default(),
+            changes: Default::default(),
             upload: Default::default(),
             private: user.encrypt(pair.to_pkcs8_der().unwrap().as_bytes()),
             orgs: vec![json!({"id": "o1", "name": "Northquay", "type": 2, "organizationUserId": "m-sam", "key": format!("4.{}", base64::engine::general_purpose::STANDARD.encode(wrapped_org))})],
@@ -292,6 +295,27 @@ fn route(m: &Mock, method: &str, path: &str, head: &str, body: &str) -> (u16, Va
             (200, if file { json!({"fileUploadType": 0, "url": "x", "sendResponse": c}) } else { c })
         }
         ("POST", p) if p.starts_with("/api/sends/") && p.ends_with("/file/file1") => (200, Value::Null),
+        // Like Bitwarden's server, down to ignoring a new password while there is one.
+        ("PUT", p) if p.starts_with("/api/sends/") => {
+            let new: Value = serde_json::from_str(body).unwrap();
+            let mut all = m.sends.lock().unwrap();
+            let Some(s) = all.iter_mut().find(|x| p.ends_with(x["id"].as_str().unwrap())) else { return (404, Value::Null) };
+            assert_eq!(new["type"], s["type"]);
+            for k in ["key", "name", "notes", "deletionDate", "expirationDate", "maxAccessCount", "disabled", "hideEmail"] {
+                s[k] = new[k].clone();
+            }
+            if s["type"] == 0 {
+                s["text"] = new["text"].clone();
+            }
+            if !(s["authType"] == 1 && new["authType"] == 1) {
+                assert!(new["authType"] != 1 || new["password"].is_string());
+                for k in ["authType", "password", "emails"] {
+                    s[k] = new[k].clone();
+                }
+            }
+            m.changes.lock().unwrap().push(s.clone());
+            (200, s.clone())
+        }
         ("DELETE", p) if p.starts_with("/api/sends/") => {
             m.sends.lock().unwrap().retain(|x| !p.ends_with(x["id"].as_str().unwrap()));
             (200, Value::Null)
@@ -411,6 +435,23 @@ fn route(m: &Mock, method: &str, path: &str, head: &str, body: &str) -> (u16, Va
             } else if p.ends_with("/restore") {
                 c["deletedDate"] = Value::Null;
                 (200, m.put(c, Some(device)))
+            } else if p.ends_with("/share") {
+                let r: Value = serde_json::from_str(body).unwrap();
+                assert!(c["organizationId"].is_null() && r["cipher"]["organizationId"].is_string() && r["collectionIds"].as_array().is_some_and(|a| !a.is_empty()));
+                assert_eq!(r["cipher"]["lastKnownRevisionDate"], c["revisionDate"]);
+                let mut n = r["cipher"].clone();
+                n["id"] = json!(id);
+                n["collectionIds"] = r["collectionIds"].clone();
+                n["attachments"] = c["attachments"].clone();
+                for a in n["attachments"].as_array_mut().into_iter().flatten() {
+                    let new = r["cipher"]["attachments2"][a["id"].as_str().unwrap()].clone();
+                    if new.is_object() {
+                        (a["fileName"], a["key"]) = (new["fileName"].clone(), new["key"].clone());
+                    }
+                }
+                let mut made = m.put(n, Some(device));
+                made.as_object_mut().unwrap().remove("collectionIds");
+                (200, made)
             } else {
                 let mut n: Value = serde_json::from_str(body).unwrap();
                 n["id"] = json!(id);

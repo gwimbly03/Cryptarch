@@ -199,7 +199,7 @@ async fn extension_searches_edits_and_saves() {
     settle(&h);
 
     // Nothing at all before the user approves.
-    for cmd in ["search", "item", "fill", "generate", "copy", "edit", "logins", "shelves"] {
+    for cmd in ["search", "item", "fill", "generate", "copy", "edit", "logins", "shelves", "share_now", "change_share"] {
         let r = b.ask(json!({"cmd": cmd, "url": "https://g.example"}));
         assert_eq!((r["state"].as_str(), r.as_object().unwrap().len()), (Some("unpaired"), 3), "{cmd}: {r}");
     }
@@ -253,6 +253,20 @@ async fn extension_searches_edits_and_saves() {
     assert_eq!(b.ask(json!({"cmd": "search", "shelf": "trash"}))["total"], 1);
     let g = b.ask(json!({"cmd": "generate", "recipe": {"style": "Words", "words": 900, "separator": " ", "number": false}}));
     assert_eq!(g["password"].as_str().unwrap().split(' ').count(), 10, "limits hold");
+    // A link made and then changed; it stays the same link.
+    let mut share = json!({"name": "Door", "text": "code 1", "hours": 24, "opens": 0, "access": "password", "password": "fern"});
+    let link = b.ask(json!({"cmd": "share", "share": share}))["link"].clone();
+    let x = b.ask(json!({"cmd": "shares"}))["shares"][0]["id"].clone();
+    let now = b.ask(json!({"cmd": "share_now", "item": x}))["share"].clone();
+    assert_eq!((&now["name"], &now["text"], &now["access"]), (&json!("Door"), &json!("code 1"), &json!("password")));
+    (share["text"], share["hours"], share["opens"], share["password"], share["paused"]) = (json!("code 2"), json!(0), json!(3), json!(""), json!(true));
+    assert_eq!(b.ask(json!({"cmd": "change_share", "item": x, "share": share}))["changed"], true);
+    let now = b.ask(json!({"cmd": "share_now", "item": x}))["share"].clone();
+    assert_eq!((&now["text"], &now["opens"], &now["access"], &now["paused"]), (&json!("code 2"), &json!(3), &json!("password"), &json!(true)));
+    assert_eq!(b.ask(json!({"cmd": "shares"}))["shares"][0]["link"], link);
+    share["name"] = json!("");
+    assert!(b.ask(json!({"cmd": "change_share", "item": x, "share": share}))["error"].is_string());
+    assert!(b.ask(json!({"cmd": "change_share", "item": "nope", "share": share}))["error"].is_string());
     b.ask(json!({"cmd": "lock"}));
     assert_eq!(b.ask(json!({"cmd": "item", "item": id}))["state"], "locked");
 }
@@ -356,7 +370,7 @@ async fn real_ssh_tools_can_use_vault_keys() {
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_links_open_with_only_the_link() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    use cryptarch::{crypto::SymKey, send::{Access, NewShare}};
+    use cryptarch::{crypto::SymKey, send::{Access, Change, NewShare}};
     let m = Mock::start(0, None, true).await;
     let d = dir();
     let h = engine::start(Store::at(d.clone()), |_| {});
@@ -410,6 +424,48 @@ async fn shared_links_open_with_only_the_link() {
         assert!(link(&h).is_err());
     }
     let id = m.sends.lock().unwrap()[0]["id"].as_str().unwrap().to_owned();
+    // Changing a link keeps the link itself, and whatever isn't changed.
+    let now = |id: &str| {
+        h.send(Cmd::ShareNow(id.into()));
+        wait(&h, "link as it is", |e| if let Evt::ShareNow(c) = e { Some(*c) } else { None })
+    };
+    let change = |c: Change| {
+        h.send(Cmd::ChangeShare(c));
+        wait(&h, "changed", |e| if let Evt::ShareChanged(r) = e { Some(r) } else { None })
+    };
+    let at = |n: usize| m.sends.lock().unwrap()[n].clone();
+    let proof_of = |pw: &str| {
+        let mut proof = [0u8; 32];
+        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(pw.as_bytes(), &seed, 100_000, &mut proof);
+        base64::engine::general_purpose::STANDARD.encode(proof)
+    };
+    let was = at(0);
+    let c = now(&id);
+    assert_eq!((c.name.as_str(), c.text.as_str(), c.opens, c.paused), ("Wifi", "Password: moss-Lantern-5", 3, false));
+    assert!(matches!(&c.access, Access::Password(p) if p.is_empty()));
+    change(Change { name: "Guest wifi".into(), text: secret("fern-7"), opens: 10, ..c }).unwrap();
+    let (key, _) = key_of(&l);
+    let is = at(0);
+    assert_eq!(key.decrypt_str(is["name"].as_str().unwrap()).unwrap().as_str(), "Guest wifi");
+    assert_eq!(key.decrypt_str(is["text"]["text"].as_str().unwrap()).unwrap().as_str(), "fern-7");
+    assert_eq!((&is["key"], &is["password"], &is["deletionDate"], is["maxAccessCount"].as_u64()), (&was["key"], &was["password"], &was["deletionDate"], Some(10)));
+    // A new password takes hold, and the link is never open without one.
+    m.changes.lock().unwrap().clear();
+    change(Change { access: Access::Password(secret("new-one")), hours: 168, ..now(&id) }).unwrap();
+    assert_eq!((at(0)["password"].as_str(), at(0)["disabled"].as_bool()), (Some(proof_of("new-one").as_str()), Some(false)));
+    assert_ne!(at(0)["deletionDate"], was["deletionDate"]);
+    assert!(m.changes.lock().unwrap().iter().all(|s| s["password"].is_string() || s["disabled"] == true));
+    change(Change { access: Access::Anyone, paused: true, ..now(&id) }).unwrap();
+    assert_eq!((at(0)["password"].clone(), at(0)["disabled"].as_bool()), (serde_json::Value::Null, Some(true)));
+    assert!(change(Change { access: Access::Password(secret("")), ..now(&id) }).is_err());
+    assert!(change(Change { text: secret(""), ..now(&id) }).is_err());
+    assert!(change(Change { name: " ".into(), ..now(&id) }).is_err());
+    // A file keeps its content.
+    let (file, was) = (at(1)["id"].as_str().unwrap().to_owned(), at(1));
+    let c = now(&file);
+    assert!(c.file.as_deref() == Some("Contract final.pdf") && matches!(&c.access, Access::Emails(e) if e[..] == ["pat@example.com"]));
+    change(Change { opens: 0, ..c }).unwrap();
+    assert_eq!((&at(1)["file"], &at(1)["emails"], &at(1)["maxAccessCount"]), (&was["file"], &was["emails"], &serde_json::Value::Null));
     h.send(Cmd::Unshare(id));
     wait(&h, "removed", |e| matches!(e, Evt::Shares(s) if s.len() == 1 && s[0].name == "Contract").then_some(()));
     assert_eq!(m.sends.lock().unwrap().len(), 1);
@@ -1041,4 +1097,72 @@ async fn generated_passwords_are_remembered_encrypted() {
     h.send(Cmd::ClearMade);
     made(&h, &[]);
     assert!(!file.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn items_move_into_an_organization_whole() {
+    use cryptarch::crypto::SymKey;
+    use serde_json::json;
+    let m = Mock::start(0, None, true).await;
+    let e = |k: &SymKey, s: &str| k.encrypt(s.as_bytes());
+    // One encrypted with the user's key throughout, with everything that has to come along.
+    let file_key = SymKey::generate();
+    let mut plain = m.login("Router", "admin", "moss-1", "https://router.example");
+    plain["fields"] = json!([{"type": 1, "name": e(&m.user, "PIN"), "value": e(&m.user, "4711"), "linkedId": null}]);
+    plain["passwordHistory"] = json!([{"password": e(&m.user, "older-1"), "lastUsedDate": "2025-01-01T00:00:00Z"}]);
+    plain["login"]["totp"] = json!(e(&m.user, "GEZDGNBVGY3TQOJQ"));
+    plain["attachments"] = json!([{"id": "a1", "fileName": e(&m.user, "map.pdf"), "size": "9", "key": m.user.encrypt(&file_key.to_bytes())}]);
+    // One with a key of its own, and one with a file from before files had keys.
+    let own = SymKey::generate();
+    let mut keyed = m.login("Switch", "", "", "");
+    keyed["key"] = json!(m.user.encrypt(&own.to_bytes()));
+    keyed["name"] = json!(e(&own, "Switch"));
+    keyed["login"] = json!({"username": e(&own, "root"), "password": e(&own, "fern-2"), "totp": null, "uris": []});
+    let mut old = m.login("Printer", "x", "y", "https://p.example");
+    old["attachments"] = json!([{"id": "a2", "fileName": e(&m.user, "old.pdf"), "size": "9"}]);
+    let ids: Vec<String> = [&plain, &keyed, &old].iter().map(|c| c["id"].as_str().unwrap().to_owned()).collect();
+    for c in [plain, keyed, old] {
+        m.put(c, None);
+    }
+    let h = engine::start(Store::at(dir()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    let items = settle(&h);
+    let item = |id: &str| items.iter().find(|i| i.id == id).unwrap().clone();
+    let to = |i: &Item, folder: &str| Draft { shared: Some(("o1".into(), folder.into())), ..i.draft() };
+    let saved = |d: Draft| {
+        let (id, at) = (d.id.clone().unwrap(), vec![d.shared.clone().unwrap().1]);
+        h.send(Cmd::Save(d));
+        wait(&h, "saved or refused", |e| match e {
+            Evt::Upsert { item, .. } if item.id == id && item.collections == at => Some(Ok(*item)),
+            Evt::Notice(n) if n != "Saved" => Some(Err(n)),
+            _ => None,
+        })
+    };
+    // Not without a folder, nor one the user can't use.
+    for bad in ["", "f1", "nope"] {
+        assert!(saved(to(&item(&ids[0]), bad)).is_err());
+    }
+    // Edited and moved at once.
+    let mut d = to(&item(&ids[0]), "c3");
+    d.username = "root".into();
+    let now = saved(d).unwrap();
+    assert_eq!((now.org.as_deref(), &now.collections[..], now.folder.as_ref()), (Some("o1"), &["c3".to_string()][..], None));
+    let o = now.open();
+    assert_eq!((o.username.as_str(), o.password.as_str(), o.totp.as_str(), o.uris[0].as_str()), ("root", "moss-1", "GEZDGNBVGY3TQOJQ", "https://router.example"));
+    assert_eq!((now.custom()[0].value.as_str(), now.history()[0].0.as_str()), ("4711", "older-1"));
+    let f = now.attachments().remove(0);
+    assert_eq!((f.name.as_str(), f.key.unwrap().to_bytes()), ("map.pdf", file_key.to_bytes()));
+    // On the server, none of it is left in the user's own key.
+    let raw = m.ciphers.lock().unwrap()[&ids[0]].to_string();
+    for s in raw.split('"').filter(|s| s.starts_with("2.") && s.contains('|')) {
+        assert!(m.user.decrypt(s).is_err() && m.org_key.decrypt(s).is_ok());
+    }
+    let now = saved(to(&item(&ids[1]), "c2")).unwrap();
+    assert_eq!((now.name.as_str(), now.open().password.as_str()), ("Switch", "fern-2"));
+    assert_eq!(m.org_key.decrypt(m.ciphers.lock().unwrap()[&ids[1]]["key"].as_str().unwrap()).unwrap().to_vec(), own.to_bytes().to_vec());
+    assert!(saved(to(&item(&ids[2]), "c2")).is_err_and(|e| e.contains("file")));
+    assert!(m.ciphers.lock().unwrap()[&ids[2]]["organizationId"].is_null());
+    // Within the organization, to another folder.
+    let now = saved(Draft { name: "Core switch".into(), ..to(&now, "c1") }).unwrap();
+    assert_eq!((now.name.as_str(), &now.collections[..]), ("Core switch", &["c1".to_string()][..]));
 }

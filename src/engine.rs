@@ -11,7 +11,7 @@ use crate::{
     made::{self, Made},
     model::{self, Draft, Folder, Item, Keys, Kind},
     push::{self, Push},
-    send::{self, NewShare, Share},
+    send::{self, Change, NewShare, Share},
     shared::{self, Org},
     store::{account_id, Account, Settings, Store},
     util::{unix_now, Recipe, Totp},
@@ -81,6 +81,9 @@ pub enum Cmd {
     /// The user's answer to `Evt::Pair`.
     Pair { print: String, allow: bool },
     Share(NewShare),
+    /// Ask for `Evt::ShareNow`, to change a link.
+    ShareNow(String),
+    ChangeShare(Change),
     Unshare(String),
     /// A generated password was copied; keep it in the history.
     Made(Secret),
@@ -165,6 +168,9 @@ pub enum Evt {
     /// Weak, reused and leaked passwords by item id.
     Health { found: HashMap<String, Health>, leaks_checked: bool },
     Shares(Vec<Share>),
+    /// A link as it is now, ready to be changed.
+    ShareNow(Box<Change>),
+    ShareChanged(Result<(), String>),
     /// A website's icon as a PNG, or none.
     Icon { site: String, png: Option<Arc<Vec<u8>>> },
     /// A new link is ready, or why it isn't.
@@ -304,6 +310,7 @@ enum Done {
     /// Saved for the browser, which is waiting for the outcome.
     Stored(oneshot::Sender<Value>, Result<Value, ApiError>),
     Shared(Result<Value, String>, Option<oneshot::Sender<Value>>),
+    ShareChanged(Result<Value, String>, Option<oneshot::Sender<Value>>),
     Unshared(String, Result<Value, ApiError>),
     Health(HashMap<String, Health>),
     Leaks(Result<HashMap<Print, u64>, String>),
@@ -503,6 +510,11 @@ impl Engine {
                 }
             }
             Cmd::Share(new) => self.share(new, None),
+            Cmd::ShareNow(id) => match self.share_now(&id) {
+                Some(c) => self.emit(Evt::ShareNow(Box::new(c))),
+                None => self.emit(Evt::Notice("This link can't be changed here.".into())),
+            },
+            Cmd::ChangeShare(new) => self.change_share(new, None),
             Cmd::Unshare(id) => self.unshare(id),
             Cmd::CheckLeaks => self.check_leaks(),
             Cmd::Icon(site) => self.icon(site),
@@ -857,6 +869,25 @@ impl Engine {
                 Some(r) => { let _ = r.send(json!({ "state": "ready", "error": e })); }
                 None => self.emit(Evt::Shared(Err(e))),
             },
+            Done::ShareChanged(result, reply) => {
+                let result = result.map(|v| {
+                    if let Some(s) = &mut self.session {
+                        if let Some(old) = s.sends.iter_mut().find(|x| model::text(x, "id") == model::text(&v, "id")) {
+                            *old = v;
+                        }
+                        s.dirty = true;
+                        s.version += 1;
+                    }
+                    self.emit_shares();
+                });
+                match (reply, result) {
+                    (Some(r), Ok(())) => { let _ = r.send(json!({ "state": "ready", "changed": true })); }
+                    (Some(r), Err(e)) => { let _ = r.send(json!({ "state": "ready", "error": e })); }
+                    (None, r) => self.emit(Evt::ShareChanged(r)),
+                }
+                // Also after a failure, which may have left the link paused.
+                self.sync();
+            }
             Done::Unshared(id, Ok(_)) | Done::Unshared(id, Err(ApiError::NotFound)) => {
                 if let Some(s) = &mut self.session {
                     s.sends.retain(|v| model::text(v, "id") != Some(&id));
@@ -1199,6 +1230,26 @@ impl Engine {
         self.spawn(async move { Done::Shared(send::create(api, user, new).await, reply) });
     }
 
+    fn raw_share(&self, id: &str) -> Option<&Value> {
+        self.session.as_ref()?.sends.iter().find(|v| model::text(v, "id") == Some(id))
+    }
+
+    fn share_now(&self, id: &str) -> Option<Change> {
+        Change::from_raw(self.raw_share(id)?, &self.session.as_ref()?.keys.user)
+    }
+
+    fn change_share(&self, new: Change, reply: Option<oneshot::Sender<Value>>) {
+        let Some(s) = &self.session else { return };
+        let old = self.raw_share(&new.id).cloned();
+        let (api, user) = (s.api.clone(), s.keys.user.clone());
+        self.spawn(async move {
+            Done::ShareChanged(match old {
+                Some(old) => send::change(api, user, old, new).await,
+                None => Err("That link is gone.".into()),
+            }, reply)
+        });
+    }
+
     fn unshare(&self, id: String) {
         let Some(s) = &self.session else { return };
         if uuid::Uuid::parse_str(&id).is_err() {
@@ -1527,7 +1578,41 @@ impl Engine {
         }
         let (api, id) = (s.api.clone(), draft.id.clone());
         let shared = draft.shared.as_ref().filter(|_| id.is_none()).map(|x| x.1.clone());
+        // An item that exists goes to an organization, or to another folder in its own.
+        let mut give = None;
+        let mut place = None;
+        if let (Some(i), Some((org, to))) = (original, &draft.shared) {
+            if !s.tree.iter().any(|f| f.id == *to && f.writable && f.org.as_ref().is_some_and(|o| o.0 == *org)) {
+                return Err("Choose a folder in the organization first.".into());
+            }
+            match &i.org {
+                None => {
+                    let key = s.keys.orgs.get(org).ok_or("Not saved. The organization's key is missing.")?;
+                    req = model::give(req, i, org, key)?;
+                    give = Some(to.clone());
+                }
+                Some(o) if o != org => return Err("Not saved. An organization's item can't be moved to another one.".into()),
+                Some(_) if i.collections[..] == [to.clone()] => {}
+                Some(_) if i.collections.len() > 1 || !i.can_view => return Err("Not saved. Use Change shared folders for this item.".into()),
+                Some(_) => place = Some(to.clone()),
+            }
+        }
         Ok(async move {
+            if let (Some(id), Some(c)) = (&id, give) {
+                let req = json!({ "cipher": req, "collectionIds": [c] });
+                let mut now = api.call(Method::PUT, &format!("/ciphers/{id}/share"), Some(&req)).await?;
+                if model::collection_ids(&now).is_none_or(|c| c.is_empty()) {
+                    now["collectionIds"] = req["collectionIds"].clone();
+                }
+                return Ok(now);
+            }
+            if let (Some(id), Some(c)) = (&id, place) {
+                let saved = api.call(Method::PUT, &format!("/ciphers/{id}"), Some(&req)).await?;
+                return match shared::place(&api, id, &[c]).await {
+                    Ok(now) => Ok(now.unwrap_or(saved)),
+                    Err(e) => Err(ApiError::Server(format!("Your other changes were saved, but the item wasn't moved. {e}"))),
+                };
+            }
             if let Some(c) = shared {
                 let req = json!({ "cipher": req, "collectionIds": [c] });
                 let mut made = api.call(Method::POST, "/ciphers/create", Some(&req)).await?;

@@ -82,6 +82,8 @@ pub struct ShareAsk {
     pub password: Zeroizing<String>,
     pub emails: String,
     pub hide_email: bool,
+    /// Only for a link that exists.
+    pub paused: bool,
 }
 
 /// An item as edited in the extension.

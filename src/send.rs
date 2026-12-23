@@ -44,6 +44,25 @@ pub struct NewShare {
     pub hide_email: bool,
 }
 
+/// What can be changed about a link that exists, filled in with how it is now.
+#[derive(Clone)]
+pub struct Change {
+    pub id: String,
+    pub name: String,
+    /// Empty for a file, whose content can't be changed.
+    pub text: Secret,
+    pub file: Option<String>,
+    pub ends: i64,
+    /// Hours from now until it ends; 0 leaves the time alone.
+    pub hours: u32,
+    pub opens: u32,
+    /// An empty password leaves the one it has.
+    pub access: Access,
+    pub hide_email: bool,
+    /// The link stays, but doesn't open.
+    pub paused: bool,
+}
+
 /// A link that already exists.
 #[derive(Clone, Debug)]
 pub struct Share {
@@ -56,6 +75,7 @@ pub struct Share {
     pub opened: u64,
     pub limit: Option<u64>,
     pub guarded: bool,
+    pub paused: bool,
 }
 
 impl Share {
@@ -71,7 +91,7 @@ impl Share {
             Some(n) => format!("opened {} of {n}", self.opened),
             None => format!("opened {} times", self.opened),
         };
-        format!("{time}, {opened}{}", if self.guarded { ", protected" } else { "" })
+        format!("{}{time}, {opened}{}", if self.paused { "Paused. " } else { "" }, if self.guarded { ", protected" } else { "" })
     }
 
     pub fn from_raw(v: &Value, user: &SymKey, base: &str) -> Option<Share> {
@@ -88,8 +108,109 @@ impl Share {
             opened: get(v, "accessCount").as_u64().unwrap_or(0),
             limit: get(v, "maxAccessCount").as_u64(),
             guarded: text(v, "password").is_some() || text(v, "emails").is_some(),
+            paused: get(v, "disabled") == true,
         })
     }
+}
+
+impl Change {
+    pub fn from_raw(v: &Value, user: &SymKey) -> Option<Change> {
+        let key = SymKey::for_share(&user.decrypt(text(v, "key")?).ok()?);
+        let share = Share::from_raw(v, user, "")?;
+        let words = match get(v, "type").as_u64() {
+            Some(0) => key.decrypt_str(text(get(v, "text"), "text")?).ok()?,
+            Some(1) => Default::default(),
+            _ => return None,
+        };
+        Some(Change {
+            text: words, hours: 0, opens: share.limit.unwrap_or(0) as u32,
+            access: match (text(v, "password"), text(v, "emails")) {
+                (Some(_), _) => Access::Password(Default::default()),
+                (_, Some(e)) => Access::Emails(e.split(',').map(String::from).collect()),
+                _ => Access::Anyone,
+            },
+            hide_email: get(v, "hideEmail") == true, paused: share.paused,
+            id: share.id, name: share.name, file: share.file, ends: share.ends,
+        })
+    }
+}
+
+/// Who may open it, as the server wants it.
+fn guard(req: &mut Value, access: &Access, seed: &[u8]) -> Result<(), String> {
+    (req["authType"], req["password"], req["emails"]) = (json!(2), Value::Null, Value::Null);
+    match access {
+        Access::Anyone => {}
+        Access::Password(p) if p.is_empty() => return Err("Choose a password for the link first.".into()),
+        Access::Password(p) => {
+            req["authType"] = json!(1);
+            req["password"] = json!(password_proof(p, seed));
+        }
+        Access::Emails(list) => {
+            let list: Vec<String> = list.iter().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()).collect();
+            if list.is_empty() || list.iter().any(|e| !e.contains('@') || e.contains(char::is_whitespace)) {
+                return Err("Check the email addresses. Separate them with commas.".into());
+            }
+            req["authType"] = json!(0);
+            req["emails"] = json!(list.join(","));
+        }
+    }
+    Ok(())
+}
+
+/// Change a share, keeping its link. `old` is the server's record of it, and so is the reply.
+pub async fn change(api: Arc<Api>, user: SymKey, old: Value, new: Change) -> Result<Value, String> {
+    if new.name.trim().is_empty() {
+        return Err("Give the link a name first.".into());
+    }
+    let unreadable = || "This link can't be changed here.".to_string();
+    let wrapped = text(&old, "key").ok_or_else(unreadable)?;
+    let seed = user.decrypt(wrapped).map_err(|_| unreadable())?;
+    let key = SymKey::for_share(&seed);
+    let mut req = json!({
+        "type": get(&old, "type"),
+        "key": wrapped,
+        "name": key.encrypt(new.name.trim().as_bytes()),
+        "notes": get(&old, "notes"),
+        "deletionDate": get(&old, "deletionDate"),
+        "expirationDate": get(&old, "expirationDate"),
+        "maxAccessCount": (new.opens > 0).then_some(new.opens),
+        "disabled": new.paused,
+        "hideEmail": new.hide_email,
+    });
+    if new.hours > 0 {
+        let ends = OffsetDateTime::now_utc() + time::Duration::hours(new.hours.min(720) as i64);
+        req["deletionDate"] = json!(ends.format(&Rfc3339).map_err(|e| e.to_string())?);
+        req["expirationDate"] = Value::Null;
+    }
+    match get(&old, "type").as_u64() {
+        Some(0) if new.text.is_empty() => return Err("There's nothing to share yet.".into()),
+        Some(0) => req["text"] = json!({ "text": key.encrypt(new.text.as_bytes()), "hidden": get(get(&old, "text"), "hidden") }),
+        Some(1) => {}
+        _ => return Err(unreadable()),
+    }
+    let had_password = text(&old, "password").is_some();
+    match &new.access {
+        Access::Password(p) if p.is_empty() && had_password => {
+            (req["authType"], req["password"], req["emails"]) = (json!(1), Value::Null, Value::Null);
+        }
+        a => guard(&mut req, a, &seed)?,
+    }
+    let at = format!("/sends/{}", uuid::Uuid::parse_str(&new.id).map_err(|_| unreadable())?);
+    let replaces = had_password && matches!(&new.access, Access::Password(p) if !p.is_empty());
+    if replaces {
+        // Bitwarden's server ignores a new password while there is one. Take the old
+        // one off first, with the link paused so that nobody gets in without one.
+        let mut off = req.clone();
+        (off["disabled"], off["authType"], off["password"]) = (json!(true), json!(2), Value::Null);
+        api.call(Method::PUT, &at, Some(&off)).await.map_err(|e| e.to_string())?;
+    }
+    let done = api.call(Method::PUT, &at, Some(&req)).await
+        .map_err(|e| if replaces { format!("The new password wasn't saved, so the link is paused. Try again. {e}") } else { e.to_string() })?;
+    if matches!(new.access, Access::Anyone) && text(&done, "password").is_some() {
+        // Older servers only take a password off this way.
+        return api.call(Method::PUT, &format!("{at}/remove-password"), None).await.map_err(|e| e.to_string());
+    }
+    Ok(done)
 }
 
 /// Create a share and upload its content. Returns the server's record of it.
@@ -110,24 +231,8 @@ pub async fn create(api: Arc<Api>, user: SymKey, new: NewShare) -> Result<Value,
         "maxAccessCount": (new.opens > 0).then_some(new.opens),
         "disabled": false,
         "hideEmail": new.hide_email,
-        "authType": 2, "password": null, "emails": null,
     });
-    match &new.access {
-        Access::Anyone => {}
-        Access::Password(p) if p.is_empty() => return Err("Choose a password for the link first.".into()),
-        Access::Password(p) => {
-            req["authType"] = json!(1);
-            req["password"] = json!(password_proof(p, &*seed));
-        }
-        Access::Emails(list) => {
-            let list: Vec<String> = list.iter().map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()).collect();
-            if list.is_empty() || list.iter().any(|e| !e.contains('@') || e.contains(char::is_whitespace)) {
-                return Err("Check the email addresses. Separate them with commas.".into());
-            }
-            req["authType"] = json!(0);
-            req["emails"] = json!(list.join(","));
-        }
-    }
+    guard(&mut req, &new.access, &*seed)?;
     let Some(path) = new.file else {
         if new.text.is_empty() {
             return Err("There's nothing to share yet.".into());

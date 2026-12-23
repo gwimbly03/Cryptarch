@@ -7,7 +7,7 @@ use crate::{
     engine::{self, Question, Cmd, Evt, Handle, Link, Who},
     health::Health,
     model::{Entry, Custom, Detail, Draft, Folder, Item, Kind},
-    send::{self, Access, NewShare, Share},
+    send::{self, Access, Change, NewShare, Share},
     palette::{self, Palette},
     platform::{self, Desk, Hub, Signal},
     search::{Finder, Marks},
@@ -218,8 +218,11 @@ pub enum Window {
     Quick,
 }
 
-/// The form for a new shared link.
+/// The form for a new shared link, or for changing one.
 struct ShareForm {
+    /// The link being changed, as it was.
+    old: Option<Box<Change>>,
+    paused: bool,
     name: String,
     /// The item being shared, or None for typed text and files.
     item: Option<String>,
@@ -243,9 +246,21 @@ struct ShareForm {
 impl ShareForm {
     fn new(name: String, item: Option<String>, is_file: bool) -> Self {
         ShareForm {
-            name, item, is_file, password_only: false, text: Default::default(), file: None, hours: 24, opens: 0, access: 0,
+            old: None, paused: false, name, item, is_file, password_only: false, text: Default::default(), file: None, hours: 24, opens: 0, access: 0,
             password: Default::default(), show: false, emails: String::new(), hide_email: false, busy: false, problem: String::new(), link: None,
         }
+    }
+
+    fn change(c: Box<Change>) -> Self {
+        let mut f = ShareForm::new(c.name.clone(), None, c.file.is_some());
+        (f.text, f.hours, f.opens, f.hide_email, f.paused) = (c.text.clone(), 0, c.opens.into(), c.hide_email, c.paused);
+        match &c.access {
+            Access::Anyone => {}
+            Access::Password(_) => f.access = 1,
+            Access::Emails(e) => (f.access, f.emails) = (2, e.join(", ")),
+        }
+        f.old = Some(c);
+        f
     }
 
     fn take_file(&mut self, p: std::path::PathBuf) {
@@ -961,6 +976,20 @@ impl App {
                         }
                     }
                 }
+                Evt::ShareNow(c) => {
+                    if self.show_shares && self.share.is_none() {
+                        self.share = Some(ShareForm::change(c));
+                    }
+                }
+                Evt::ShareChanged(Ok(())) => {
+                    self.share.take_if(|f| f.old.is_some());
+                    self.say("Link changed");
+                    self.good = true;
+                }
+                Evt::ShareChanged(Err(e)) => match &mut self.share {
+                    Some(f) if f.old.is_some() => (f.busy, f.problem) = (false, e),
+                    _ => self.say(e),
+                },
                 Evt::ShareFile => {
                     if self.screen == Screen::Vault {
                         self.share = Some(ShareForm::new(String::new(), None, true));
@@ -1063,7 +1092,12 @@ impl App {
                 return;
             }
             Action::Edit => {
-                let draft = item.draft();
+                let mut draft = item.draft();
+                if let (Some(org), [at], true) = (&item.org, &item.collections[..], item.can_view) {
+                    if self.folders.iter().any(|f| f.id == *at && f.writable) {
+                        draft.shared = Some((org.clone(), at.clone()));
+                    }
+                }
                 let kind = item.kind;
                 self.editor = Some(Editor { uris: draft.uris.join("\n"), draft, show: false, saving: false, kind, stale: false, site: None, typed: Instant::now() });
                 self.focus = true;
@@ -1539,13 +1573,13 @@ impl App {
         self.refilter();
         if self.settings.tree {
             let side = egui::Frame::new().fill(panel()).inner_margin(Margin { left: 12, right: 8, top: 14, bottom: 10 });
-            egui::SidePanel::left("tree").default_width(360.0).width_range(270.0..=640.0).frame(side).show(ctx, |ui| self.tree(ui));
+            egui::SidePanel::left("tree").default_width(360.0).width_range(270.0..=900.0).frame(side).show(ctx, |ui| self.tree(ui));
         } else {
             let side = egui::Frame::new().fill(panel()).inner_margin(Margin::symmetric(10, 14));
             egui::SidePanel::left("shelves").exact_width(216.0).resizable(false).show_separator_line(false).frame(side)
                 .show(ctx, |ui| self.shelves(ui));
             let mid = egui::Frame::new().fill(base()).inner_margin(Margin { left: 12, right: 6, top: 14, bottom: 0 });
-            egui::SidePanel::left("folders").default_width(380.0).width_range(240.0..=520.0).frame(mid)
+            egui::SidePanel::left("folders").default_width(380.0).width_range(240.0..=900.0).frame(mid)
                 .show(ctx, |ui| self.list(ui));
         }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(base()).inner_margin(Margin::symmetric(24, 18)))
@@ -2532,7 +2566,7 @@ impl App {
         });
         ui.add_space(8.0);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.set_max_width(520.0_f32.min(ui.available_width() - 12.0));
+            ui.set_max_width(ui.available_width() - 12.0);
             ui.spacing_mut().item_spacing.y = 6.0;
             if e.stale {
                 ui.label(RichText::new("Another device just changed this item. Saving will replace that change.").color(alert()));
@@ -2542,7 +2576,8 @@ impl App {
             if std::mem::take(&mut self.focus) {
                 n.request_focus();
             }
-            place_fields(ui, &self.folders, &mut e.draft);
+            let was = e.draft.id.as_ref().and_then(|id| self.items.iter().find(|i| i.id == *id));
+            place_fields(ui, &self.folders, was, &mut e.draft);
             match e.kind {
                 Kind::Ssh if e.draft.id.is_none() => {
                     ui.add_space(4.0);
@@ -3010,7 +3045,7 @@ impl App {
         if !self.show_shares || self.share.is_some() {
             return;
         }
-        let (mut close, mut copy, mut end, mut new) = (false, None, None, None);
+        let (mut close, mut copy, mut end, mut new, mut edit) = (false, None, None, None, None);
         let m = egui::Modal::new("shares".into()).frame(egui::Frame::window(&ctx.style()).inner_margin(20)).show(ctx, |ui| {
             ui.set_width(460.0);
             title(ui, "Shared links", "Send text or a file to anyone. They only need the link, not an account.");
@@ -3035,6 +3070,9 @@ impl App {
                         if tool(ui, Icon::Trash, "Stop sharing", muted()).clicked() {
                             end = Some(x.id.clone());
                         }
+                        if tool(ui, Icon::Pencil, "Edit", muted()).clicked() {
+                            edit = Some(x.id.clone());
+                        }
                         if tool(ui, Icon::Copy, "Copy link", muted()).clicked() {
                             copy = Some(x.link.clone());
                         }
@@ -3049,6 +3087,9 @@ impl App {
         }
         if let Some(id) = end {
             self.h.send(Cmd::Unshare(id));
+        }
+        if let Some(id) = edit {
+            self.h.send(Cmd::ShareNow(id));
         }
         if let Some(file) = new {
             self.share = Some(ShareForm::new(String::new(), None, file));
@@ -3077,7 +3118,7 @@ impl App {
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
         if let Some(p) = dropped {
             let f = self.share.get_or_insert_with(|| ShareForm::new(String::new(), None, true));
-            if f.is_file && !f.busy && f.link.is_none() {
+            if f.is_file && !f.busy && f.link.is_none() && f.old.is_none() {
                 f.take_file(p);
             }
         }
@@ -3101,10 +3142,13 @@ impl App {
                 });
                 return;
             }
-            title(ui, if f.is_file { "Share a file" } else if f.item.is_some() { "Share this login" } else { "Share text" },
-                "Encrypted on this computer. Only someone with the link can read it.");
+            title(ui, if f.old.is_some() { "Edit link" } else if f.is_file { "Share a file" } else if f.item.is_some() { "Share this login" } else { "Share text" },
+                if f.old.is_some() { "The link stays the same, so you don't have to send it again." } else { "Encrypted on this computer. Only someone with the link can read it." });
+            let had_password = f.old.as_ref().is_some_and(|c| matches!(c.access, Access::Password(_)));
             ui.add_enabled_ui(!f.busy, |ui| {
-                if f.is_file {
+                if let Some(file) = f.old.as_ref().and_then(|c| c.file.as_ref()) {
+                    ui.add(egui::Label::new(file).truncate()).on_hover_text("To send another file, make a new link.");
+                } else if f.is_file {
                     ui.horizontal(|ui| {
                         pick = ui.add_enabled(self.picking.is_none(), egui::Button::new("Choose file")).clicked();
                         let name = f.file.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
@@ -3120,18 +3164,33 @@ impl App {
                 input(ui, TextEdit::singleline(&mut f.name));
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        label(ui, "Stops working after");
-                        choice(ui, "hours", &mut f.hours, &send::LIFETIMES.map(|(h, t)| (h as u64, t)));
+                        label(ui, if f.old.is_some() { "Stops working" } else { "Stops working after" });
+                        let mut times: Vec<(u64, String)> = send::LIFETIMES.iter().map(|&(h, t)| (h as u64, if f.old.is_some() { format!("{t} from now") } else { t.into() })).collect();
+                        if f.old.is_some() {
+                            times.insert(0, (0, "When it did before".into()));
+                        }
+                        let times: Vec<(u64, &str)> = times.iter().map(|(h, t)| (*h, t.as_str())).collect();
+                        choice(ui, "hours", &mut f.hours, &times);
                     });
                     ui.vertical(|ui| {
                         label(ui, "Can be opened");
-                        choice(ui, "opens", &mut f.opens, &[(0, "Any number of times"), (1, "Once"), (3, "3 times"), (10, "10 times")]);
+                        let mut times = vec![(0, "Any number of times"), (1, "Once"), (3, "3 times"), (10, "10 times")];
+                        // One made elsewhere can have any limit.
+                        let own = f.old.as_ref().map_or(0, |c| c.opens as u64);
+                        let own_text = format!("{own} times");
+                        if !times.iter().any(|t| t.0 == own) {
+                            times.push((own, &own_text));
+                        }
+                        choice(ui, "opens", &mut f.opens, &times);
                     });
                 });
                 label(ui, "Who can open it");
                 ui.radio_value(&mut f.access, 0, "Anyone with the link");
                 ui.radio_value(&mut f.access, 1, "Anyone with the link and a password");
                 if f.access == 1 {
+                    if had_password {
+                        ui.label(RichText::new("Leave this empty to keep the password it has.").color(muted()).size(12.5));
+                    }
                     secret(ui, &mut f.password, &mut f.show);
                     if ui.button("Generate").clicked() {
                         f.password = self.settings.recipe.make();
@@ -3145,6 +3204,9 @@ impl App {
                 ui.add_space(6.0);
                 ui.checkbox(&mut f.hide_email, "Hide my email address from them")
                     .on_hover_text("Bitwarden then shows them a warning that the sender is hidden.");
+                if f.old.is_some() {
+                    ui.checkbox(&mut f.paused, "Pause this link").on_hover_text("Nobody can open it until you turn this off again.");
+                }
             });
             if !f.problem.is_empty() {
                 ui.add_space(6.0);
@@ -3152,7 +3214,7 @@ impl App {
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                let text = if !f.busy { "Create link" } else if f.is_file { "Uploading…" } else { "Creating…" };
+                let text = if f.old.is_some() { if f.busy { "Saving…" } else { "Save" } } else if !f.busy { "Create link" } else if f.is_file { "Uploading…" } else { "Creating…" };
                 go = ui.add_enabled(!f.busy, accent(text)).clicked();
                 close = ui.button("Cancel").clicked();
             });
@@ -3171,19 +3233,20 @@ impl App {
                 Some(id) => self.item(id).map(|i| i.login_text(f.password_only)).unwrap_or_default(),
                 None => f.text.clone(),
             };
-            if f.is_file && f.file.is_none() {
+            let access = match f.access {
+                1 => Access::Password(f.password.clone()),
+                2 => Access::Emails(f.emails.split(',').map(String::from).collect()),
+                _ => Access::Anyone,
+            };
+            let (name, hours, opens, hide_email) = (f.name.clone(), f.hours as u32, f.opens as u32, f.hide_email);
+            if let Some(old) = &f.old {
+                f.busy = true;
+                self.h.send(Cmd::ChangeShare(Change { name, text, hours, opens, access, hide_email, paused: f.paused, ..(**old).clone() }));
+            } else if f.is_file && f.file.is_none() {
                 f.problem = "Choose a file first.".into();
             } else {
                 f.busy = true;
-                self.h.send(Cmd::Share(NewShare {
-                    name: f.name.clone(), text, file: f.file.clone().filter(|_| f.is_file), hours: f.hours as u32, opens: f.opens as u32,
-                    access: match f.access {
-                        1 => Access::Password(f.password.clone()),
-                        2 => Access::Emails(f.emails.split(',').map(String::from).collect()),
-                        _ => Access::Anyone,
-                    },
-                    hide_email: f.hide_email,
-                }));
+                self.h.send(Cmd::Share(NewShare { name, text, file: f.file.clone().filter(|_| f.is_file), hours, opens, access, hide_email }));
             }
         }
         if !close && !m.should_close() {
@@ -3744,18 +3807,19 @@ fn add_menu(ui: &mut Ui, place: Option<&str>) -> Option<Option<Kind>> {
 
 /// Whose vault an item goes in, and which folder there. Items that exist already
 /// stay with their owner, and one in an organization is always in a folder.
-fn place_fields(ui: &mut Ui, folders: &[Folder], d: &mut Draft) {
+fn place_fields(ui: &mut Ui, folders: &[Folder], was: Option<&Item>, d: &mut Draft) {
+    let home = was.and_then(|i| i.org.as_ref());
     let mut orgs: Vec<&(String, String)> = vec![];
-    if d.id.is_none() {
-        for o in folders.iter().filter(|f| f.writable).filter_map(|f| f.org.as_ref()) {
-            if !orgs.contains(&o) {
-                orgs.push(o);
-            }
+    for o in folders.iter().filter(|f| f.writable || home.is_some()).filter_map(|f| f.org.as_ref()) {
+        if !orgs.contains(&o) && home.is_none_or(|h| *h == o.0) {
+            orgs.push(o);
         }
     }
-    let owner = d.shared.as_ref().map(|s| s.0.clone());
+    // In several folders, or in one the user can't change.
+    let fixed = home.is_some() && d.shared.is_none();
+    let owner = d.shared.as_ref().map(|s| s.0.clone()).or(home.cloned());
     let inside = |o: Option<&String>| folders.iter().filter(|f| f.org.as_ref().map(|x| &x.0) == o && (o.is_none() || f.writable)).collect::<Vec<_>>();
-    let wide = ui.available_width().min(520.0);
+    let wide = ui.available_width();
     let half = (wide - 10.0) / 2.0;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -3763,15 +3827,19 @@ fn place_fields(ui: &mut Ui, folders: &[Folder], d: &mut Draft) {
             ui.vertical(|ui| {
                 label(ui, "Vault");
                 let now = orgs.iter().find(|o| Some(&o.0) == owner.as_ref()).map_or("My vault", |o| o.1.as_str());
-                egui::ComboBox::from_id_salt("vault").selected_text(now).width(half).truncate().show_ui(ui, |ui| {
-                    if ui.selectable_label(owner.is_none(), "My vault").clicked() {
-                        d.shared = None;
-                    }
-                    for o in &orgs {
-                        if ui.selectable_label(owner.as_ref() == Some(&o.0), &o.1).clicked() && owner.as_ref() != Some(&o.0) {
-                            (d.folder, d.shared) = (None, inside(Some(&o.0)).first().map(|f| (o.0.clone(), f.id.clone())));
+                ui.add_enabled_ui(home.is_none(), |ui| {
+                    egui::ComboBox::from_id_salt("vault").selected_text(now).width(half).truncate().show_ui(ui, |ui| {
+                        if ui.selectable_label(owner.is_none(), "My vault").clicked() && owner.is_some() {
+                            (d.folder, d.shared) = (was.and_then(|i| i.folder.clone()), None);
                         }
-                    }
+                        for o in &orgs {
+                            if ui.selectable_label(owner.as_ref() == Some(&o.0), &o.1).clicked() && owner.as_ref() != Some(&o.0) {
+                                // Others will see it, so where an existing item goes is for the user to say.
+                                let first = if was.is_some() { Some(String::new()) } else { inside(Some(&o.0)).first().map(|f| f.id.clone()) };
+                                (d.folder, d.shared) = (None, first.map(|f| (o.0.clone(), f)));
+                            }
+                        }
+                    }).response.on_disabled_hover_text("Bitwarden can't move an item out of an organization. Make a new one in My vault instead.");
                 });
             });
         }
@@ -3779,24 +3847,34 @@ fn place_fields(ui: &mut Ui, folders: &[Folder], d: &mut Draft) {
             label(ui, "Folder");
             let owner = d.shared.as_ref().map(|s| s.0.clone());
             let at = d.shared.as_ref().map(|s| &s.1).or(d.folder.as_ref()).cloned();
-            let now = folders.iter().find(|f| Some(&f.id) == at.as_ref()).map_or("No folder", |f| f.name.as_str());
-            egui::ComboBox::from_id_salt("folder").selected_text(now).width(if orgs.is_empty() { wide } else { half }).truncate().height(360.0).show_ui(ui, |ui| {
-                if owner.is_none() && ui.selectable_label(at.is_none(), "No folder").clicked() {
-                    d.folder = None;
-                }
-                for f in inside(owner.as_ref()) {
-                    if ui.selectable_label(at.as_ref() == Some(&f.id), &f.name).clicked() {
-                        match &owner {
-                            Some(o) => d.shared = Some((o.clone(), f.id.clone())),
-                            None => d.folder = Some(f.id.clone()),
+            let name = |id: Option<&String>| folders.iter().find(|f| Some(&f.id) == id).map(|f| f.name.clone());
+            let now = match was {
+                Some(i) if fixed && i.collections.len() > 1 => format!("In {} folders", i.collections.len()),
+                Some(i) if fixed => name(i.collections.iter().next()).unwrap_or_else(|| "No folder".into()),
+                _ => name(at.as_ref()).unwrap_or_else(|| if owner.is_some() { "Choose a folder" } else { "No folder" }.into()),
+            };
+            ui.add_enabled_ui(!fixed, |ui| {
+                egui::ComboBox::from_id_salt("folder").selected_text(now).width(if orgs.is_empty() { wide } else { half }).truncate().height(360.0).show_ui(ui, |ui| {
+                    if owner.is_none() && ui.selectable_label(at.is_none(), "No folder").clicked() {
+                        d.folder = None;
+                    }
+                    for f in inside(owner.as_ref()) {
+                        // Indented as in the tree, so what is inside what can be seen.
+                        let text = format!("{}{}", "      ".repeat(f.depth), f.label);
+                        if ui.selectable_label(at.as_ref() == Some(&f.id), text).on_hover_text(&f.name).clicked() {
+                            match &owner {
+                                Some(o) => d.shared = Some((o.clone(), f.id.clone())),
+                                None => d.folder = Some(f.id.clone()),
+                            }
                         }
                     }
-                }
+                }).response.on_disabled_hover_text("Use Change shared folders on the item instead.");
             });
         });
     });
     if let Some(o) = d.shared.as_ref().and_then(|s| orgs.iter().find(|o| o.0 == s.0)) {
-        ui.label(RichText::new(format!("Everyone in {} who can use this folder will see it.", o.1)).color(muted()).size(12.5));
+        let moves = if was.is_some() && home.is_none() { " Once saved, it can't be moved back to My vault." } else { "" };
+        ui.label(RichText::new(format!("Everyone in {} who can use this folder will see it.{moves}", o.1)).color(if moves.is_empty() { muted() } else { spark() }).size(12.5));
     }
 }
 

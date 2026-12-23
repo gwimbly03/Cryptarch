@@ -2,7 +2,7 @@
 //! it always sees the current vault.
 
 use super::*;
-use crate::{bridge::{browser_print, code, matches, Ask, Extra, Request}, model::Custom, search::{Finder, Marks}, send::Access};
+use crate::{bridge::{browser_print, code, matches, Ask, Extra, Request, ShareAsk}, model::Custom, search::{Finder, Marks}, send::Access};
 
 /// Rows sent for one search. The rest are reachable by typing more.
 const ROWS: usize = 100;
@@ -364,13 +364,24 @@ impl Engine {
                         _ => return refuse("That item can't be shared."),
                     }
                 };
-                let access = match a.access.as_str() {
-                    "password" => Access::Password(a.password.clone()),
-                    "emails" => Access::Emails(a.emails.split(',').map(String::from).collect()),
-                    "anyone" => Access::Anyone,
-                    _ => return refuse("Choose who can open the link."),
-                };
+                let Some(access) = access(a) else { return refuse("Choose who can open the link.") };
                 self.share(NewShare { name, text, file: None, hours: a.hours, opens: a.opens, access, hide_email: a.hide_email }, reply.take());
+                Value::Null
+            }
+            "share_now" => {
+                let Some(c) = self.share_now(&r.item) else { return refuse("This link can't be changed here.") };
+                let (access, emails) = match &c.access {
+                    Access::Anyone => ("anyone", String::new()),
+                    Access::Password(_) => ("password", String::new()),
+                    Access::Emails(e) => ("emails", e.join(", ")),
+                };
+                json!({ "state": "ready", "share": { "id": c.id, "name": c.name, "text": c.text.as_str(), "file": c.file, "opens": c.opens,
+                    "access": access, "emails": emails, "hide_email": c.hide_email, "paused": c.paused } })
+            }
+            "change_share" => {
+                let (Some(a), Some(now)) = (&r.share, self.share_now(&r.item)) else { return refuse("That link is gone.") };
+                let Some(access) = access(a) else { return refuse("Choose who can open the link.") };
+                self.change_share(Change { name: a.name.clone(), text: a.text.clone(), hours: a.hours, opens: a.opens, access, hide_email: a.hide_email, paused: a.paused, ..now }, reply.take());
                 Value::Null
             }
             "unshare" => { self.unshare(r.item.clone()); ready() }
@@ -452,4 +463,13 @@ impl Engine {
             }
         }
     }
+}
+
+fn access(a: &ShareAsk) -> Option<Access> {
+    Some(match a.access.as_str() {
+        "password" => Access::Password(a.password.clone()),
+        "emails" => Access::Emails(a.emails.split(',').map(String::from).collect()),
+        "anyone" => Access::Anyone,
+        _ => return None,
+    })
 }

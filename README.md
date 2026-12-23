@@ -132,8 +132,10 @@ only what you're allowed to do is offered, and the server has the last word.
   deleted, but only the organization's owners and admins can reach them afterwards.
 - **Change shared folders** on an item picks which of the organization's folders it is in.
 
-Not here: giving people access, moving your own items into an organization, and changing the
-shared folders of several items at once.
+To give one of your own items to an organization, edit it and pick the organization under **Vault**,
+then a folder. Bitwarden can't move it back out afterwards.
+
+Not here: giving people access, and changing the shared folders of several items at once.
 
 ## Adding things
 
@@ -141,8 +143,8 @@ shared folders of several items at once.
 you clicked last in the tree; the menu says which. Right-clicking a folder opens the same menu
 for that folder. The **+** in the extension does the same.
 
-- Organizations' shared folders work too, if you may add items there. An item can't be moved
-  to another owner afterwards.
+- Organizations' shared folders work too, if you may add items there. An item in an
+  organization can't be moved out of it afterwards.
 - **Vault** picks your own vault or an organization, and **Folder** where in it. An item in an
   organization is always in one of its folders.
 - A folder can go inside another one.
@@ -284,6 +286,9 @@ Bitwarden's own apps.
 - The page shows your account's email address, so people know who sent it. You can hide
   it, but Bitwarden then warns them that the sender is hidden.
 - Links stop working after the time you choose, and you can end them at any moment.
+- The pencil under **Shared links** changes a link you already sent: its text, name, end,
+  limit or who can open it. You can also pause it. The link itself stays the same. A file
+  can't be swapped for another.
   They can also have a limit on opens, a password, or a list of allowed email addresses.
 - Someone who has opened a link can keep a copy. Change shared passwords afterwards.
 - On bitwarden.com, sharing files needs a paid plan, and other options may too.

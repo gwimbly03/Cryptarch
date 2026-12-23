@@ -714,23 +714,32 @@ async function edit(r, type) {
   const [uris, urisBox] = box("Websites, one per line", "textarea", { value: r.uris.join("\n"), rows: 2 });
   const [totp, totpBox] = box("One-time code secret", "input", { value: r.totp, type: "password" });
   const [notes, notesBox] = box("Notes", "textarea", { value: r.notes, rows: 3 });
-  // Where it goes. A new item can also go into an organization, always in one of
-  // its folders; one that exists stays with its owner.
-  const orgs = new Map(fresh ? folders.filter((f) => f.org && f.writable).map((f) => [f.org, f.org_name]) : []);
+  // Where it goes. An item can go into an organization, always in one of its
+  // folders, but not out of one again. One in several folders is changed in the app.
+  const home = fresh ? null : folders.find((f) => f.org && r.collections?.includes(f.id));
+  const own_org = !fresh && r.collections?.length > 0;
+  const fixed = own_org && !(home?.writable && r.collections.length === 1);
+  const orgs = new Map(folders.filter((f) => f.org && (own_org ? f.org === home?.org : f.writable)).map((f) => [f.org, f.org_name]));
   const owner = el("select", { id: "f-owner" }, el("option", { value: "" }, "My vault"), ...[...orgs].map(([id, n]) => el("option", { value: id }, n)));
   const folder = el("select", { id: "f-folder" });
   const seen = el("p", { className: "small", style: "margin:6px 1px 0" });
   const fill = (id) => {
     const org = owner.value;
-    folder.replaceChildren(...(org ? [] : [el("option", { value: "" }, "No folder")]),
+    folder.replaceChildren(...(!org ? [el("option", { value: "" }, "No folder")] : fixed ? [el("option", { value: "" }, r.collections.length > 1 ? `In ${r.collections.length} folders` : home?.name ?? "")]
+        // Others will see it, so where an existing item goes is for the user to say.
+        : !fresh && !home ? [el("option", { value: "" }, "Choose a folder")] : []),
       ...folders.filter((f) => (f.org ?? "") === org && (!org || f.writable)).map((f) => el("option", { value: f.id }, f.name)));
     folder.value = id ?? folder.options[0].value;
-    seen.textContent = org ? `Everyone in ${orgs.get(org)} who can use this folder will see it.` : "";
+    seen.textContent = org ? `Everyone in ${orgs.get(org)} who can use this folder will see it.${!fresh && !home ? " Once saved, it can't be moved back to My vault." : ""}` : "";
     seen.hidden = !org;
   };
   owner.addEventListener("change", () => fill());
-  owner.value = at?.writable && at.org ? at.org : "";
-  fill(at?.writable ? at.id : r.folder);
+  owner.value = home ? home.org : at?.writable && at.org ? at.org : "";
+  fill(home ? (fixed ? "" : home.id) : at?.writable ? at.id : r.folder);
+  owner.disabled = own_org;
+  folder.disabled = fixed;
+  if (own_org) owner.title = "Bitwarden can't move an item out of an organization. Make a new one in My vault instead.";
+  if (fixed) folder.title = "Change its shared folders in the Cryptarch app.";
   const place = el("div", {}, el("div", { className: "pairs" },
     orgs.size > 0 && el("div", {}, el("label", { for: "f-owner" }, "Vault"), owner),
     el("div", { className: orgs.size ? "" : "full" }, el("label", { for: "f-folder" }, "Folder"), folder)), seen);
@@ -762,8 +771,9 @@ async function edit(r, type) {
   const parts = type === "login" ? login : type === "ssh" && fresh ? [pemBox] : [ownBox];
   const cancel = () => (fresh ? list(true) : item(r.id));
   const body = form(async () => {
+    if (owner.value && !folder.value && !fixed) return toast("Choose a folder first.");
     save.disabled = true;
-    const draft = { kind: type, special: [...own].map(([k, e]) => [k, e.value]), shared: owner.value ? folder.value : null, name: name.value, username: user.value, password: r.login ? pass.value : "", totp: totp.value, uris: uris.value.split("\n"), notes: notes.value, folder: owner.value ? null : folder.value || null, favorite: star.checked, custom: custom() };
+    const draft = { kind: type, special: [...own].map(([k, e]) => [k, e.value]), shared: owner.value ? folder.value : null, name: name.value, username: user.value, password: r.login ? pass.value : "", totp: totp.value, uris: uris.value.split("\n"), notes: notes.value, folder: own_org ? r.folder : owner.value ? null : folder.value || null, favorite: star.checked, custom: custom() };
     const done = await run("edit", { item: r.id ?? "", draft });
     save.disabled = false;
     if (done) {
@@ -789,6 +799,11 @@ async function shares() {
     !r.shares.length && el("p", { className: "empty", style: "padding-top:90px" }, "No links yet. To share a login, open it and choose the link icon."),
     group(...r.shares.map((x) => el("div", { className: "field" }, el("div", {}, el("small", {}, `${x.file ? "File. " : ""}${x.about}`), el("output", {}, x.name)),
       copier(async () => { await navigator.clipboard.writeText(x.link); return true; }, "Copy link"),
+      tool("pencil", "Edit", async () => {
+        const now = await run("share_now", { item: x.id });
+        if (now?.share) share(null, now.share);
+        else if (now) toast("Update the Cryptarch app to edit links.");
+      }),
       button("Stop", async (e) => {
         e.target.disabled = true;
         if (await run("unshare", { item: x.id })) setTimeout(shares, 700);
@@ -797,20 +812,28 @@ async function shares() {
   foot(button("Share text", () => share(null), "wide"), button("Share a file", () => send("share_file"), "go wide"));
 }
 
-function share(item) {
+// A new link for an item or for typed text, or changes to the link `old`.
+function share(item, old) {
   const back = () => (item ? list(true).then(() => show_item(item.id)) : shares());
   const field = (label, e) => el("div", {}, el("label", { for: (e.id = `s-${label.replace(/\W/g, "")}`) }, label), e);
   const pick = (options) => el("select", {}, ...options.map(([v, t]) => el("option", { value: v }, t)));
   const what = pick([["all", "Username, password and website"], ["password", "Password only"]]);
-  const text = el("textarea", { rows: 4 });
-  const name = el("input", { value: item?.name ?? "", autocomplete: "off" });
-  const hours = pick([[1, "1 hour"], [24, "1 day"], [48, "2 days"], [72, "3 days"], [168, "7 days"], [336, "14 days"], [720, "30 days"]]);
-  hours.value = 24;
-  const opens = pick([[0, "Any number of times"], [1, "Once"], [3, "3 times"], [10, "10 times"]]);
+  const text = el("textarea", { rows: 4, value: old?.text ?? "" });
+  const name = el("input", { value: old?.name ?? item?.name ?? "", autocomplete: "off" });
+  const times = [[1, "1 hour"], [24, "1 day"], [48, "2 days"], [72, "3 days"], [168, "7 days"], [336, "14 days"], [720, "30 days"]];
+  const hours = pick(old ? [[0, "When it did before"], ...times.map(([h, t]) => [h, `${t} from now`])] : times);
+  hours.value = old ? 0 : 24;
+  const limits = [[0, "Any number of times"], [1, "Once"], [3, "3 times"], [10, "10 times"]];
+  // One made elsewhere can have any limit.
+  if (old && !limits.some(([n]) => n === old.opens)) limits.push([old.opens, `${old.opens} times`]);
+  const opens = pick(limits);
+  opens.value = old?.opens ?? 0;
   const access = pick([["anyone", "Anyone with the link"], ["password", "Anyone with the link and a password"], ["emails", "Only these email addresses"]]);
-  const password = el("input", { type: "text", autocomplete: "off", className: "mono" });
-  const emails = el("input", { placeholder: "pat@example.com, lee@example.com", autocomplete: "off" });
-  const hide = el("input", { type: "checkbox" });
+  access.value = old?.access ?? "anyone";
+  const password = el("input", { type: "text", autocomplete: "off", className: "mono", placeholder: old?.access === "password" ? "Leave empty to keep the one it has" : "" });
+  const emails = el("input", { placeholder: "pat@example.com, lee@example.com", autocomplete: "off", value: old?.emails ?? "" });
+  const hide = el("input", { type: "checkbox", checked: old?.hide_email ?? false });
+  const paused = el("input", { type: "checkbox", checked: old?.paused ?? false });
   const passwordBox = field("Password for the link", password);
   const emailBox = field("Email addresses", emails);
   const sync = () => {
@@ -821,25 +844,27 @@ function share(item) {
   sync();
   const body = form(async () => {
     make.disabled = true;
-    make.textContent = "Creating…";
-    const r = await run("share", { item: item?.id ?? "", share: {
+    make.textContent = old ? "Saving…" : "Creating…";
+    const r = await run(old ? "change_share" : "share", { item: old?.id ?? item?.id ?? "", share: {
       password_only: what.value === "password", name: name.value, text: item ? "" : text.value, hours: Number(hours.value), opens: Number(opens.value),
-      access: access.value, password: password.value, emails: emails.value, hide_email: hide.checked } });
+      access: access.value, password: password.value, emails: emails.value, hide_email: hide.checked, paused: paused.checked } });
     make.disabled = false;
-    make.textContent = "Create link";
+    make.textContent = old ? "Save" : "Create link";
+    if (old) return r?.changed && shares().then(() => toast("Link changed"));
     if (!r?.link) return;
     show("shared", el("div", { className: "big mono", style: "font-size:13px;margin:4px 0 12px" }, r.link),
       el("p", {}, access.value === "password" ? "Send the password another way, such as by phone, not in the same message."
         : access.value === "emails" ? "They'll get a code by email to confirm it's them." : "Anyone you give it to can open it in a browser."));
     bar(shares, "Your link is ready");
     foot(button("Done", shares, "wide"), button("Copy link", async () => { await navigator.clipboard.writeText(r.link); toast("Link copied"); }, "go wide"));
-  }, el("p", { className: "small", style: "margin:0 0 4px 1px" }, "Encrypted on this computer. Only someone with the link can read it."),
-  item ? field("What to share", what) : field("Text", text), field("Name, shown to the person you send it to", name),
-  field("Stops working after", hours), field("Can be opened", opens), field("Who can open it", access), passwordBox, emailBox,
-  el("label", { className: "check", style: "margin:16px 2px 4px", title: "Bitwarden then shows them a warning that the sender is hidden." }, "Hide my email address from them", hide));
+  }, el("p", { className: "small", style: "margin:0 0 4px 1px" }, old ? "The link stays the same, so you don't have to send it again." : "Encrypted on this computer. Only someone with the link can read it."),
+  old?.file ? el("p", { style: "margin:8px 1px 0", title: "To send another file, make a new link." }, old.file) : item ? field("What to share", what) : field("Text", text), field("Name, shown to the person you send it to", name),
+  field(old ? "Stops working" : "Stops working after", hours), field("Can be opened", opens), field("Who can open it", access), passwordBox, emailBox,
+  el("label", { className: "check", style: "margin:16px 2px 4px", title: "Bitwarden then shows them a warning that the sender is hidden." }, "Hide my email address from them", hide),
+  old && el("label", { className: "check", style: "margin:12px 2px 4px", title: "Nobody can open it until you turn this off again." }, "Pause this link", paused));
   show("share", body);
-  bar(back, item ? `Share ${item.name}` : "Share text");
-  const make = submitter("Create link");
+  bar(back, old ? "Edit link" : item ? `Share ${item.name}` : "Share text");
+  const make = submitter(old ? "Save" : "Create link");
   foot(button("Cancel", back, "wide"), make);
 }
 const show_item = (id) => item(id);
@@ -1011,7 +1036,7 @@ document.addEventListener("keydown", (e) => {
 // After the files are updated the browser keeps running the old background
 // script beside this new window. Restart the extension then; the next time it
 // is opened, both are new. At most once a minute, in case that doesn't help.
-const BUILD = 4;
+const BUILD = 5;
 async function open() {
   if ((await send("build").catch(() => null)) !== BUILD && Date.now() - (Number(localStorage.restarted) || 0) > 60000) {
     localStorage.restarted = Date.now();

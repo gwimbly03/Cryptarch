@@ -170,7 +170,8 @@ pub struct Draft {
     pub uris: Vec<String>,
     pub notes: Secret,
     pub folder: Option<String>,
-    /// (organization, shared folder) to put a new item in, instead of the user's own vault.
+    /// (organization, shared folder) to put the item in, instead of the user's own vault.
+    /// For one that is in an organization already, another folder there.
     pub shared: Option<(String, String)>,
     pub favorite: bool,
     /// The fields of a card, identity or new SSH key, by their stored name.
@@ -714,6 +715,47 @@ pub fn to_request(draft: &Draft, original: Option<&Item>, keys: &Keys, user_id: 
         req["login"] = login;
     }
     Some(req)
+}
+
+/// Turn the request that edits a user's own item into one that gives it to an organization.
+/// Everything in it has to be readable with the organization's key afterwards.
+pub fn give(mut req: Value, item: &Item, org_id: &str, org: &SymKey) -> Result<Value, String> {
+    let key = item.key.as_ref().filter(|_| item.org.is_none()).ok_or("Not saved. This item can't be moved.")?;
+    let files = list(&item.raw, "attachments");
+    if files.iter().any(|a| text(a, "key").is_none()) {
+        return Err("Not moved. A file on this item is stored in an old way that can't be moved. Save it, delete it here, then add it again after moving.".into());
+    }
+    if text(&item.raw, "key").is_some() {
+        // The item has a key of its own, which everything in it uses. Only that is passed on.
+        req["key"] = json!(org.encrypt(&key.to_bytes()));
+    } else {
+        rekey(&mut req, key, org).ok_or("Not moved. Part of this item can't be read, and would be lost.")?;
+        if !files.is_empty() {
+            let mut all = json!({});
+            for a in files {
+                let mut f = json!({ "fileName": get(a, "fileName"), "key": get(a, "key") });
+                rekey(&mut f, key, org).ok_or("Not moved. A file on this item can't be read.")?;
+                all[text(a, "id").unwrap_or("")] = f;
+            }
+            req["attachments2"] = all;
+        }
+    }
+    req["organizationId"] = json!(org_id);
+    req["folderId"] = Value::Null;
+    Ok(req)
+}
+
+/// Encrypt everything encrypted in `v` again, with another key.
+fn rekey(v: &mut Value, from: &SymKey, to: &SymKey) -> Option<()> {
+    match v {
+        Value::Object(m) => m.values_mut().try_for_each(|x| rekey(x, from, to)),
+        Value::Array(a) => a.iter_mut().try_for_each(|x| rekey(x, from, to)),
+        Value::String(s) if s.as_bytes().get(1) == Some(&b'.') && s.contains('|') => {
+            *s = to.encrypt(&from.decrypt(s).ok()?);
+            Some(())
+        }
+        _ => Some(()),
+    }
 }
 
 fn map_remove(v: &mut Value, name: &str) {

@@ -248,10 +248,10 @@ async function toTab(tabId, msg) {
   }
 }
 
-const PASS = new Set(["start", "unlock", "switch", "search", "icons", "shelves", "item", "copy", "edit", "add_folder", "trash", "restore", "generate", "copy_generated", "made", "copy_made", "clear_made", "shares", "share", "unshare", "share_file", "leaks", "sync", "lock", "show", "show_item", "pair"]);
+const PASS = new Set(["start", "unlock", "switch", "search", "icons", "shelves", "item", "copy", "edit", "add_folder", "trash", "restore", "generate", "copy_generated", "made", "copy_made", "clear_made", "shares", "share", "share_now", "change_share", "unshare", "share_file", "leaks", "sync", "lock", "show", "show_item", "pair"]);
 
 // Raise this, here and in popup.js, whenever the two have to match.
-const BUILD = 4;
+const BUILD = 5;
 
 async function onPopup(m) {
   if (m.cmd === "build") return BUILD;
