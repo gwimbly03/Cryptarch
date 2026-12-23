@@ -41,9 +41,9 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         include:
           - os: ubuntu-latest
-            image: debian:bullseye-slim
+            image: quay.io/pypa/manylinux_2_28_x86_64
     runs-on: ${{ matrix.os }}
-    # Build natively against the oldest supported glibc (2.31).
+    # AlmaLinux 8, so the download runs on any distribution with glibc 2.28 or newer.
     container: ${{ matrix.image }}
     outputs:
       tag: ${{ steps.version.outputs.tag }}
@@ -51,8 +51,10 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends build-essential ca-certificates curl git perl pkg-config python3 python-is-python3 zstd
+          # Perl builds the bundled OpenSSL; zstd is for the build cache.
+          dnf install -y perl perl-IPC-Cmd perl-Time-Piece zstd
+          # The system Python is too old for tools/version.py.
+          echo /opt/python/cp312-cp312/bin >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
         if: runner.os == 'Linux'
       - uses: actions/checkout@v7
