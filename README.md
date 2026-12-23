@@ -82,6 +82,19 @@ switch or to add another one. The lock screen lists the other accounts too.
 - Accounts in the background don't get live updates. They catch up when you return.
 - **Sign out** removes only the account on screen from this computer.
 
+## Adding things
+
+**New** adds a login, card, identity, secure note, SSH key or folder. It goes into the folder
+you clicked last in the tree; the menu says which. Right-clicking a folder opens the same menu
+for that folder. The **+** in the extension does the same.
+
+- Organizations' shared folders work too, if you may add items there. An item can't be moved
+  to another owner afterwards.
+- A folder can go inside another one. New folders are always your own; shared ones are made
+  in Bitwarden.
+- For an SSH key, leave the key empty to make a new Ed25519 one, or paste a private key
+  without a passphrase.
+
 ## Browser extension
 
 Works in Chrome, Brave, Edge and other Chromium browsers. Not Firefox yet.
@@ -112,6 +125,8 @@ On web pages:
 - Extra boxes, such as an account ID for IAM users, are filled from the login's custom
   fields. A field goes into the box with the same or a similar name. Add one with
   **Add account ID** when editing, or type it once when signing in and save it.
+- One-time codes are filled in too. Few sites mark the box for them, so it goes by the words
+  around it. Codes sent by text or email aren't in your vault, so those boxes are left alone.
 - After you sign in with a new or changed password, it offers to save it.
 - On sign-up forms, clicking the password box offers a generated password.
 - It never submits a form. Frames from other sites, and insecure pages for logins
@@ -183,7 +198,7 @@ would be hard to read are adjusted a little. Without the shell it matches your c
 
 ## Sharing with people outside your vault
 
-Open a login and click the link icon (or **Share** in the extension), or use **Shared
+Open a login and click the link icon, in the app or the extension, or use **Shared
 links** for text and files up to 100 MB. The other person opens the link in a browser;
 they don't need an account. This uses Bitwarden Send, so links also show up in
 Bitwarden's own apps.
@@ -249,9 +264,8 @@ visible custom fields, in any order. Letters can be skipped: `jsmith` finds
 - Unlocking Cryptarch itself with a passkey, Duo or single sign-on. Authenticator, email and
   YubiKey codes work.
 - Accounts that use Bitwarden's newer "v2" encryption. The app says so at sign-in.
-- Attachments, creating folders, deleting permanently, creating SSH keys.
-- Editing the special fields of cards, identities and SSH keys. They are shown,
-  and kept intact when you edit the rest.
+- Attachments, renaming and deleting folders, deleting permanently.
+- Replacing the key in an SSH key item. Add a new one instead.
 
 ## Build it
 

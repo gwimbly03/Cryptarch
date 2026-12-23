@@ -6,19 +6,18 @@
 <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <header>
-    <img src="icons/48.png" alt="">
-    <input id="query" type="text" placeholder="Search names, people, sites" aria-label="Search" autocomplete="off" spellcheck="false" hidden>
-    <strong id="title">Cryptarch</strong>
-    <button id="new" hidden>New</button>
-  </header>
-  <nav id="nav" hidden>
+  <header id="top">
+    <div class="find">
+      <input id="query" type="text" placeholder="Search names, people, sites" aria-label="Search" autocomplete="off" spellcheck="false">
+      <button id="new" class="go icon" title="Add an item" aria-label="Add an item"></button>
+    </div>
     <select id="shelf" aria-label="Show"></select>
-    <button id="gen" class="quiet">Generator</button>
-    <button id="more" class="quiet" aria-expanded="false">More</button>
-  </nav>
-  <div id="menu" hidden></div>
+  </header>
+  <header id="bar"></header>
   <main id="main"></main>
+  <footer id="foot"></footer>
+  <div id="menu" hidden></div>
+  <nav id="dock" aria-label="Cryptarch"></nav>
   <p id="toast" role="status"></p>
   <script src="popup.js"></script>
 </body>

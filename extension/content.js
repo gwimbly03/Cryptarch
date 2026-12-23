@@ -14,10 +14,44 @@
   };
   const isText = (e) => ["text", "email", "tel", ""].includes(e.type);
 
+  // ---- boxes for a one-time code ----
+  // Few sites mark them, so mostly the wording has to tell.
+  const plain = (t) => t.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_.:-]+/g, " ").toLowerCase();
+  const CODE = /\b(otp|totp|mfa|2fa|tfa)\b|one ?time ?(pass|code|pin)|pass ?code|authenticat(or|ion) ?(app )?(code|token)|verif(y|ication) ?(code|token)|two ?(factor|step)|\b[68] ?digit/;
+  const MAYBE = /\b(code|token|answer|pin)\b/;
+  const OTHER = /promo|coupon|discount|gift|voucher|referr|invit|\bzip\b|post(al)? ?code|country|\barea\b|dial|\bsort\b|captcha|backup|recovery|\bcvv?\b|\bcvc\b|\bcard\b|search|new ?password/;
+  const ABOUT = /authenticat(or|ion)|two ?(factor|step)|2 ?(step|fa)|multi ?factor|verification code|one ?time/;
+  // Codes that arrive by text or email aren't the ones in the vault.
+  const around = (e) => plain((e.form ?? e.closest("main, [role=main], [role=dialog]") ?? document.body).textContent.slice(0, 4000));
+  const sent = (text) => /\b(sent|sms|texted|emailed)\b/.test(text) && !/authenticator/.test(text);
+
+  function findCode(boxes) {
+    const able = boxes.filter((e) => isText(e) || e.type === "number" || e.type === "password").slice(0, 30);
+    const marked = able.find((e) => auto(e).includes("one-time-code") && e.maxLength !== 1);
+    if (marked) return [marked];
+    // One box for each digit.
+    for (let n = 0; n < able.length; n++) {
+      let end = n;
+      while (end < able.length && able[end].maxLength === 1 && able[end].form === able[n].form) end++;
+      if (end - n === 6 || end - n === 8) return auto(able[n]).includes("one-time-code") || !sent(around(able[n])) ? able.slice(n, end) : [];
+      n = Math.max(n, end - 1);
+    }
+    for (const e of able) {
+      const known = auto(e);
+      if ((e.maxLength > 0 && e.maxLength < 6) || known.some((a) => ["username", "email", "current-password", "new-password"].includes(a))) continue;
+      const said = plain(names(e).join(" "));
+      if (OTHER.test(said) || !(CODE.test(said) || MAYBE.test(said))) continue;
+      const near = around(e);
+      if (!sent(near) && (CODE.test(said) || ABOUT.test(near))) return [e];
+    }
+    return [];
+  }
+
   function find() {
     const boxes = [...document.querySelectorAll("input")].filter(visible);
-    const code = boxes.find((e) => (isText(e) || e.type === "number") && auto(e).includes("one-time-code"));
-    const passwords = boxes.filter((e) => e.type === "password" && !auto(e).includes("one-time-code"));
+    const digits = findCode(boxes);
+    const code = digits[0];
+    const passwords = boxes.filter((e) => e.type === "password" && !digits.includes(e));
     // Sign-up and change-password forms are not logins.
     const password = passwords.find((e) => {
       const same = passwords.filter((p) => p.form === e.form);
@@ -25,19 +59,19 @@
     });
     let username;
     if (password) {
-      const before = boxes.slice(0, boxes.indexOf(password)).filter((e) => isText(e) && e !== code && e.form === password.form);
+      const before = boxes.slice(0, boxes.indexOf(password)).filter((e) => isText(e) && !digits.includes(e) && e.form === password.form);
       username = before.find((e) => auto(e).includes("username")) ?? before.at(-1);
     } else if (!passwords.length) {
       // First page of a two-page sign-in.
       const loginPage = /log-?in|sign-?in|auth|sso/i.test(location.host + location.pathname);
-      username = boxes.find((e) => isText(e) && e !== code &&
+      username = boxes.find((e) => isText(e) && !digits.includes(e) &&
         (auto(e).includes("username") || (loginPage && (e.type === "email" || /user|e-?mail|login/.test(words(e))))));
     }
     // Anything else the sign-in asks for before the password, such as an account ID.
     const extra = password
-      ? boxes.slice(0, boxes.indexOf(password)).filter((e) => isText(e) && e !== username && e !== code && e.form === password.form && !/search/i.test(words(e)))
+      ? boxes.slice(0, boxes.indexOf(password)).filter((e) => isText(e) && e !== username && !digits.includes(e) && e.form === password.form && !/search/i.test(words(e)))
       : [];
-    return { username, password, code, extra };
+    return { username, password, code, digits, extra };
   }
 
   const kinds = (f) => ["username", "password", "code"].filter((k) => f[k]);
@@ -75,7 +109,10 @@
     let done = false;
     for (const k of ["username", "password", "code"]) {
       if (f[k] && values[k] && (byHand || !f[k].value)) {
-        put(f[k], values[k]);
+        if (k === "code" && f.digits.length > 1) {
+          if (values.code.length !== f.digits.length) continue;
+          f.digits.forEach((e, n) => put(e, values.code[n]));
+        } else put(f[k], values[k]);
         done = true;
       }
     }
@@ -215,7 +252,7 @@
   // What to offer for a box. `query` is what has been typed into a username box.
   async function choicesFor(box, query) {
     const f = find();
-    if (box.type === "password" && box !== f.password) {
+    if (box.type === "password" && box !== f.password && !f.digits.includes(box)) {
       return [{ name: "Use a generated password", line: "Saved after you sign up", act: async () => {
         const g = await send({ type: "generate" });
         if (!g) return;
@@ -224,7 +261,7 @@
         }
       } }];
     }
-    if (![f.username, f.password, f.code, ...f.extra].includes(box)) return [];
+    if (![f.username, f.password, ...f.digits, ...f.extra].includes(box)) return [];
     const r = await send({ type: "menu", query });
     theme = r?.theme;
     if (r?.state === "locked") return [{ name: "Unlock Cryptarch", line: "Then click the box again", act: () => send({ type: "unlock" }) }];
@@ -355,17 +392,19 @@
   let lastSent = "";
   function submitted(form) {
     const boxes = [...(form ?? document).querySelectorAll("input")];
+    // A one-time code is never something to save.
+    const { digits } = find();
     // On sign-up and change forms the new password is the last one filled in.
-    const passwords = boxes.filter((e) => e.type === "password" && e.value && !auto(e).includes("one-time-code"));
+    const passwords = boxes.filter((e) => e.type === "password" && e.value && !digits.includes(e) && !auto(e).includes("one-time-code"));
     const fresh = passwords.filter((e) => auto(e).includes("new-password"));
     const password = (fresh.at(-1) ?? passwords.at(-1))?.value ?? "";
     const first = passwords.length ? boxes.indexOf(passwords[0]) : boxes.length;
     // Two-page sign-ins often repeat the name in a hidden box on the second page.
-    const texts = boxes.slice(0, first).filter((e) => (isText(e) || e.type === "hidden") && e.value);
+    const texts = boxes.slice(0, first).filter((e) => (isText(e) || e.type === "hidden") && e.value && !digits.includes(e));
     const name = texts.find((e) => auto(e).includes("username")) ?? texts.filter((e) => e.type !== "hidden").at(-1) ?? find().username;
     const username = name?.value ?? "";
     if (!password && !(username && name === find().username)) return;
-    const others = password ? boxes.slice(0, first).filter((e) => isText(e) && visible(e) && e !== name && e.value && !auto(e).includes("one-time-code") && !/search/i.test(words(e))) : [];
+    const others = password ? boxes.slice(0, first).filter((e) => isText(e) && visible(e) && e !== name && e.value && !digits.includes(e) && !auto(e).includes("one-time-code") && !/search/i.test(words(e))) : [];
     const extras = others.slice(0, 5).map((e) => ({ label: names(e)[0] ?? "", names: names(e), value: e.value }));
     const key = JSON.stringify([username, password, extras]);
     if (key === lastSent) return;

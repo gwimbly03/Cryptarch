@@ -41,6 +41,8 @@ pub enum Cmd {
     /// Check the master password before showing a protected item.
     Verify { item: String, password: Secret },
     Save(Draft),
+    /// Make a folder in the user's own vault; `/` in the name nests it.
+    AddFolder(String),
     Trash(String),
     Restore(String),
     Refresh,
@@ -100,6 +102,8 @@ pub enum Evt {
     Upsert { item: Box<Item>, live: bool },
     Remove(String),
     Saved(String),
+    /// The new folder's id, or why it wasn't made.
+    FolderAdded(Result<String, String>),
     Verified { item: String, ok: bool },
     Link(Link),
     /// A short message for the user: a result or a problem.
@@ -240,6 +244,7 @@ enum Done {
     Fetched { id: String, seq: u64, result: Result<Value, ApiError> },
     Saved(Result<Value, ApiError>, &'static str),
     Trashed(String, Result<Value, ApiError>),
+    Folder(Result<Value, ApiError>, Option<oneshot::Sender<Value>>),
     /// Saved for the browser, which is waiting for the outcome.
     Stored(oneshot::Sender<Value>, Result<Value, ApiError>),
     Shared(Result<Value, String>, Option<oneshot::Sender<Value>>),
@@ -389,6 +394,7 @@ impl Engine {
                 });
             }
             Cmd::Save(draft) => self.save(draft),
+            Cmd::AddFolder(name) => self.add_folder(name, None),
             Cmd::Trash(id) => self.trash(id),
             Cmd::Restore(id) => self.restore(id),
             Cmd::Refresh => self.sync(),
@@ -638,6 +644,30 @@ impl Engine {
             Done::Saved(Err(e), _) | Done::Trashed(_, Err(e)) => {
                 self.emit(Evt::Notice(format!("Not saved. {e}")));
                 self.sync();
+            }
+            Done::Folder(Ok(v), reply) => {
+                let Some(s) = &mut self.session else { return };
+                let id = model::text(&v, "id").unwrap_or("").to_owned();
+                s.folders.retain(|f| model::text(f, "id") != Some(&id));
+                s.folders.push(v);
+                s.tree = read_folders(s);
+                s.dirty = true;
+                s.version += 1;
+                let (items, folders) = (s.items.values().cloned().collect(), s.tree.clone());
+                self.emit(Evt::Vault { items, folders });
+                match reply {
+                    Some(r) => { let _ = r.send(json!({ "state": "ready", "saved": id })); }
+                    None => self.emit(Evt::FolderAdded(Ok(id))),
+                }
+                // A sync already on its way may not know about it yet.
+                self.sync();
+            }
+            Done::Folder(Err(e), reply) => {
+                let e = format!("Not saved. {e}");
+                match reply {
+                    Some(r) => { let _ = r.send(json!({ "state": "ready", "error": e })); }
+                    None => self.emit(Evt::FolderAdded(Err(e))),
+                }
             }
             Done::Stored(reply, Ok(v)) => {
                 let id = model::text(&v, "id").unwrap_or("").to_owned();
@@ -1060,6 +1090,22 @@ impl Engine {
         }
     }
 
+    fn add_folder(&self, name: String, reply: Option<oneshot::Sender<Value>>) {
+        let Some(s) = &self.session else { return };
+        let name = name.split('/').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
+        let problem = if name.is_empty() { Some("Give the folder a name first.") }
+            else if s.tree.iter().any(|f| f.org.is_none() && f.name.eq_ignore_ascii_case(&name)) { Some("There's already a folder with that name.") }
+            else { None };
+        if let Some(e) = problem {
+            return match reply {
+                Some(r) => { let _ = r.send(json!({ "state": "ready", "error": e })); }
+                None => self.emit(Evt::FolderAdded(Err(e.into()))),
+            };
+        }
+        let (api, req) = (s.api.clone(), json!({ "name": s.keys.user.encrypt(name.as_bytes()) }));
+        self.spawn(async move { Done::Folder(api.call(Method::POST, "/folders", Some(&req)).await, reply) });
+    }
+
     fn save(&mut self, draft: Draft) {
         match self.prepare_save(&draft) {
             Ok(call) => self.spawn(async move { Done::Saved(call.await, "Saved") }),
@@ -1083,12 +1129,30 @@ impl Engine {
             },
             None => None,
         };
+        let made;
+        let draft = if original.is_none() && draft.kind == Kind::Ssh {
+            let pem = draft.special.iter().find(|f| f.0 == "privateKey").map_or("", |f| f.1.as_str());
+            made = Draft { special: agent::fields(pem, &draft.name)?, ..draft.clone() };
+            &made
+        } else {
+            draft
+        };
         let mut req = model::to_request(draft, original, &s.keys, user_id).ok_or("Not saved. This item can't be encrypted.")?;
         if let Some(p) = passkeys {
             model::set_passkeys(&mut req, p);
         }
         let (api, id) = (s.api.clone(), draft.id.clone());
+        let shared = draft.shared.as_ref().filter(|_| id.is_none()).map(|x| x.1.clone());
         Ok(async move {
+            if let Some(c) = shared {
+                let req = json!({ "cipher": req, "collectionIds": [c] });
+                let mut made = api.call(Method::POST, "/ciphers/create", Some(&req)).await?;
+                // The reply may leave out where the item is.
+                if model::collection_ids(&made).is_none_or(|c| c.is_empty()) {
+                    made["collectionIds"] = req["collectionIds"].clone();
+                }
+                return Ok(made);
+            }
             match &id {
                 Some(id) => api.call(Method::PUT, &format!("/ciphers/{id}"), Some(&req)).await,
                 None => api.call(Method::POST, "/ciphers", Some(&req)).await,
@@ -1180,7 +1244,9 @@ fn sign(item: Item, data: Vec<u8>, flags: u32, reply: oneshot::Sender<Vec<u8>>) 
 
 /// The user's folders and the organizations' shared ones, ready to show.
 fn read_folders(s: &Session) -> Vec<Folder> {
-    let folder = |v: &Value, name: String, org| Some(Folder { id: model::text(v, "id")?.to_owned(), label: name.clone(), name, org, depth: 0 });
+    let folder = |v: &Value, name: String, org| Some(Folder {
+        id: model::text(v, "id")?.to_owned(), label: name.clone(), name, org, depth: 0, writable: !model::get(v, "readOnly").as_bool().unwrap_or(false),
+    });
     let unreadable = || "Name can't be read".to_owned();
     let mut all: Vec<Folder> = s.folders.iter()
         .filter_map(|f| folder(f, model::text(f, "name").and_then(|n| s.keys.user.decrypt_str(n).ok()).map_or_else(unreadable, |n| n.to_string()), None))

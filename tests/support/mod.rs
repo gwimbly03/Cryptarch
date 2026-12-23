@@ -19,7 +19,7 @@ pub struct Mock {
     pub hash: String,
     pub two_factor: Option<String>,
     pub ciphers: Mutex<BTreeMap<String, Value>>,
-    pub folders: Vec<Value>,
+    pub folders: Mutex<Vec<Value>>,
     pub private: String,
     pub orgs: Vec<Value>,
     pub collections: Vec<Value>,
@@ -64,7 +64,7 @@ impl Mock {
             orgs: vec![json!({"id": "o1", "name": "Northquay", "key": format!("4.{}", base64::engine::general_purpose::STANDARD.encode(wrapped_org))})],
             collections: vec![collection("c3", "Clients/Harbour/Email"), collection("c1", "Clients"), collection("c2", "Clients/Harbour"), collection("c4", "Internal")],
             org_key,
-            folders: vec![folder("f1", "Work"), folder("f2", "Home")],
+            folders: Mutex::new(vec![folder("f1", "Work"), folder("f2", "Home")]),
             revision: Mutex::new(1),
             icons: Mutex::new(0),
             hub: broadcast::channel(256).0,
@@ -260,7 +260,7 @@ fn route(m: &Mock, method: &str, path: &str, head: &str, body: &str) -> (u16, Va
     match (method, path) {
         ("GET", p) if p.starts_with("/api/sync") => (200, json!({
             "profile": {"id": "u1", "email": EMAIL, "privateKey": m.private, "organizations": m.orgs},
-            "folders": m.folders, "collections": m.collections, "sends": *m.sends.lock().unwrap(), "ciphers": m.ciphers.lock().unwrap().values().collect::<Vec<_>>(),
+            "folders": *m.folders.lock().unwrap(), "collections": m.collections, "sends": *m.sends.lock().unwrap(), "ciphers": m.ciphers.lock().unwrap().values().collect::<Vec<_>>(),
         })),
         ("POST", "/api/sends" | "/api/sends/file/v2") => {
             let mut c: Value = serde_json::from_str(body).unwrap();
@@ -280,6 +280,23 @@ fn route(m: &Mock, method: &str, path: &str, head: &str, body: &str) -> (u16, Va
             (200, Value::Null)
         }
         ("GET", "/api/accounts/revision-date") => (200, json!(*m.revision.lock().unwrap())),
+        ("POST", "/api/folders") => {
+            let mut f: Value = serde_json::from_str(body).unwrap();
+            f["id"] = json!(uuid::Uuid::new_v4().to_string());
+            m.folders.lock().unwrap().push(f.clone());
+            (200, f)
+        }
+        ("POST", "/api/ciphers/create") => {
+            let r: Value = serde_json::from_str(body).unwrap();
+            let mut c = r["cipher"].clone();
+            assert!(c["organizationId"].is_string());
+            c["id"] = json!(uuid::Uuid::new_v4().to_string());
+            c["collectionIds"] = r["collectionIds"].clone();
+            let mut made = m.put(c, Some(device));
+            // Like the real server, say nothing about folders in the reply.
+            made.as_object_mut().unwrap().remove("collectionIds");
+            (200, made)
+        }
         ("POST", "/api/ciphers") => {
             let mut c: Value = serde_json::from_str(body).unwrap();
             c["id"] = json!(uuid::Uuid::new_v4().to_string());

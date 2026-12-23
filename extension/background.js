@@ -105,7 +105,11 @@ async function onPage(m, sender) {
     chrome.action.setBadgeTextColor({ color: "#FFFFFF" });
     chrome.action.setBadgeText({ tabId: tab.id, text: logins.length ? String(logins.length) : "" }).catch(() => {});
     if (!auto || !logins.length) return null;
-    const pick = logins.length === 1 ? logins[0] : logins.find((l) => l.id === picks[host]);
+    // With several, go by the name just typed in this tab, such as on the page
+    // before the one asking for a code, and else by the last one picked.
+    const last = typed.get(tab.id);
+    const name = last?.host === host && Date.now() - last.at < KEEP ? last.username.toLowerCase() : "";
+    const pick = logins.length === 1 ? logins[0] : (name && logins.find((l) => l.username.toLowerCase() === name)) || logins.find((l) => l.id === picks[host]);
     if (!pick || pick.protected) return null;
     const f = await ask({ cmd: "fill", url, item: pick.id, fields: m.kinds, boxes: m.boxes });
     return f.error || f.state !== "ready" ? null : values(f);
@@ -220,7 +224,7 @@ async function toTab(tabId, msg) {
   }
 }
 
-const PASS = new Set(["search", "icons", "shelves", "item", "copy", "edit", "trash", "restore", "generate", "copy_generated", "shares", "share", "unshare", "share_file", "leaks", "sync", "lock", "show", "show_item", "pair"]);
+const PASS = new Set(["search", "icons", "shelves", "item", "copy", "edit", "add_folder", "trash", "restore", "generate", "copy_generated", "shares", "share", "unshare", "share_file", "leaks", "sync", "lock", "show", "show_item", "pair"]);
 
 async function onPopup(m) {
   const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });

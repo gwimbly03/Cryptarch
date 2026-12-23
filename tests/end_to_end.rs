@@ -1,6 +1,6 @@
 mod support;
 
-use cryptarch::{api::Factor, engine::{self, Cmd, Evt, Handle, Link, Who}, model::{Draft, Item}, store::{account_id, Settings, Store}};
+use cryptarch::{api::Factor, engine::{self, Cmd, Evt, Handle, Link, Who}, model::{Draft, Item, Kind}, store::{account_id, Settings, Store}};
 use std::{path::PathBuf, time::{Duration, Instant}};
 use support::{Mock, EMAIL, PASSWORD};
 use zeroize::Zeroizing;
@@ -707,4 +707,58 @@ async fn a_single_account_from_before_is_moved() {
     h.send(Cmd::Unlock(secret(PASSWORD)));
     assert_eq!(vault(&h)[0].open().password.as_str(), "tomato-9");
     assert!(at.join("vault.json").exists() && !d.join("account.json").exists() && !d.join("vault.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adds_every_kind_and_folders() {
+    use serde_json::json;
+    let m = Mock::start(0, None, true).await;
+    let d = dir();
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    settle(&h);
+    let up = |h: &Handle| *wait(h, "saved", |e| match e {
+        Evt::Upsert { item, live: false } => Some(item),
+        Evt::Notice(s) if s.starts_with("Not saved") => panic!("{s}"),
+        _ => None,
+    });
+    let made = |h: &Handle| wait(h, "folder", |e| if let Evt::FolderAdded(r) = e { Some(r) } else { None });
+
+    h.send(Cmd::AddFolder(" Work / Servers ".into()));
+    let folder = made(&h).unwrap();
+    let stored = json!(*m.folders.lock().unwrap()).to_string();
+    assert!(stored.contains(&folder) && !stored.contains("Servers"), "the server must only see ciphertext");
+    h.send(Cmd::AddFolder("work/servers".into()));
+    assert!(made(&h).is_err());
+
+    // An SSH key without one pasted in: a new key, in that folder.
+    h.send(Cmd::Save(Draft { kind: Kind::Ssh, name: "Deploy".into(), folder: Some(folder.clone()), ..Default::default() }));
+    let key = up(&h);
+    assert_eq!((key.kind, key.folder.as_ref()), (Kind::Ssh, Some(&folder)));
+    assert!(cryptarch::agent::public(&key).is_some(), "the SSH agent can use it");
+
+    // A card in an organization's folder.
+    let number = ("number".to_string(), secret("5555 5555 5555 4444"));
+    h.send(Cmd::Save(Draft { kind: Kind::Card, name: "Fuel".into(), special: vec![number], shared: Some(("o1".into(), "c2".into())), ..Default::default() }));
+    let card = up(&h);
+    assert_eq!((card.subtitle.as_str(), card.org.as_deref(), card.collections.as_slice()), ("Mastercard ••4444", Some("o1"), &["c2".to_string()][..]));
+
+    // The same from the browser.
+    let mut b = Browser::new(&d);
+    b.ask(json!({"cmd": "pair"}));
+    let print = wait(&h, "pair", |e| if let Evt::Pair { print, .. } = e { Some(print) } else { None });
+    h.send(Cmd::Pair { print, allow: true });
+    wait(&h, "paired", |e| matches!(e, Evt::Info(_)).then_some(()));
+    let f = b.ask(json!({"cmd": "add_folder", "name": "Family"}))["saved"].clone();
+    assert!(b.ask(json!({"cmd": "add_folder", "name": "Family"}))["error"].is_string());
+    let shelves = b.ask(json!({"cmd": "shelves"}));
+    assert!(shelves["folders"].as_array().unwrap().iter().any(|x| x["id"] == f && x["name"] == "Family"));
+    assert_eq!(shelves["forms"]["card"][1]["key"], "number");
+    let n = b.ask(json!({"cmd": "edit", "draft": {"kind": "identity", "name": "Sam", "folder": f, "special": [["firstName", "Sam"], ["lastName", "Reyes"]]}}))["saved"].clone();
+    let i = b.ask(json!({"cmd": "item", "item": n}));
+    assert_eq!((i["kind"].as_str(), i["fields"][1]["value"].as_str(), &i["folder"]), (Some("Identity"), Some("Reyes"), &f));
+    let s = b.ask(json!({"cmd": "edit", "draft": {"kind": "note", "name": "Gate", "notes": "4471", "shared": "c4"}}))["saved"].clone();
+    assert_eq!(b.ask(json!({"cmd": "item", "item": s}))["collections"], json!(["c4"]));
+    assert!(b.ask(json!({"cmd": "edit", "draft": {"kind": "note", "name": "x", "shared": "nope"}}))["error"].is_string());
+    assert!(b.ask(json!({"cmd": "edit", "draft": {"kind": "ssh", "name": "x", "special": [["privateKey", "junk"]]}}))["error"].is_string());
 }

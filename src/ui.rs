@@ -6,7 +6,7 @@ use crate::{
     clip::Clipboard,
     engine::{self, Question, Cmd, Evt, Handle, Link, Who},
     health::Health,
-    model::{Custom, Detail, Draft, Folder, Item, Kind},
+    model::{Entry, Custom, Detail, Draft, Folder, Item, Kind},
     send::{self, Access, NewShare, Share},
     palette::{self, Palette},
     platform::{self, Desk, Hub, Signal},
@@ -142,11 +142,20 @@ struct Editor {
     uris: String,
     show: bool,
     saving: bool,
-    login: bool,
+    kind: Kind,
     stale: bool,
     /// Whose icon to preview, and since when that site has been typed.
     site: Option<String>,
     typed: Instant,
+}
+
+/// A folder being added.
+struct FolderForm {
+    name: String,
+    /// The folder it goes inside.
+    parent: Option<String>,
+    busy: bool,
+    problem: String,
 }
 
 /// A site's passkey request, while the user decides.
@@ -360,7 +369,7 @@ pub struct App {
     link: Link,
     items: Vec<Item>,
     folders: Vec<Folder>,
-    /// The user's own folder opened last, where new items go.
+    /// The folder chosen in the tree, where new items go.
     at_folder: Option<String>,
     lines: Vec<Line>,
     /// Folders open in the tree. My vault and organizations start open, and
@@ -375,6 +384,7 @@ pub struct App {
     stale: bool,
     open: Option<Open>,
     editor: Option<Editor>,
+    new_folder: Option<FolderForm>,
     ask: Option<(Action, Zeroizing<String>, bool)>,
     confirm_trash: bool,
     show_settings: bool,
@@ -439,6 +449,7 @@ impl App {
             stale: true,
             open: None,
             editor: None,
+            new_folder: None,
             ask: None,
             confirm_trash: false,
             show_settings: false,
@@ -557,6 +568,8 @@ impl App {
         self.open = None;
         pictures(|p| *p = Pictures::default());
         self.editor = None;
+        self.new_folder = None;
+        self.at_folder = None;
         self.ask = None;
         self.pairing = None;
         self.flash.clear();
@@ -674,6 +687,28 @@ impl App {
                         self.scroll_to = true;
                     }
                 }
+                Evt::FolderAdded(Ok(id)) => {
+                    self.new_folder = None;
+                    // Open the way to it.
+                    if let Some(n) = self.folders.iter().position(|f| f.id == id) {
+                        let mut depth = self.folders[n].depth;
+                        for f in self.folders[..n].iter().rev() {
+                            if f.depth < depth {
+                                self.opened.insert(f.id.clone());
+                                depth = f.depth;
+                            }
+                        }
+                    }
+                    self.opened.remove("closed:");
+                    self.at_folder = Some(id);
+                    self.stale = true;
+                    self.say("Folder added");
+                    self.good = true;
+                }
+                Evt::FolderAdded(Err(e)) => match &mut self.new_folder {
+                    Some(f) => (f.busy, f.problem) = (false, e),
+                    None => self.say(e),
+                },
                 Evt::Verified { item, ok } => {
                     let Some((action, pw, busy)) = &mut self.ask else { continue };
                     *busy = false;
@@ -845,8 +880,8 @@ impl App {
             }
             Action::Edit => {
                 let draft = item.draft();
-                let login = item.kind == Kind::Login;
-                self.editor = Some(Editor { uris: draft.uris.join("\n"), draft, show: false, saving: false, login, stale: false, site: None, typed: Instant::now() });
+                let kind = item.kind;
+                self.editor = Some(Editor { uris: draft.uris.join("\n"), draft, show: false, saving: false, kind, stale: false, site: None, typed: Instant::now() });
                 self.focus = true;
                 return;
             }
@@ -880,12 +915,40 @@ impl App {
         }
     }
 
-    fn new_item(&mut self, login: bool) {
-        let folder = self.at_folder.clone().filter(|f| self.folders.iter().any(|x| x.id == *f));
-        let password = if login { self.settings.recipe.make() } else { Default::default() };
+    /// Start what was picked in an add menu; `None` is a folder.
+    fn add(&mut self, what: Option<Kind>) {
+        match what {
+            Some(k) => self.new_item(k),
+            None => {
+                let parent = self.at_folder.clone().filter(|id| self.folders.iter().any(|f| f.org.is_none() && f.id == *id));
+                self.new_folder = Some(FolderForm { name: String::new(), parent, busy: false, problem: String::new() });
+                self.focus = true;
+            }
+        }
+    }
+
+    fn new_item(&mut self, kind: Kind) {
+        let at = self.at_folder.as_ref().and_then(|id| self.folders.iter().find(|x| x.id == *id));
+        let (mut folder, mut shared) = (None, None);
+        match at {
+            Some(f) if !f.writable => {
+                let text = format!("You can't add to {}, so this goes in your own vault.", f.label);
+                self.say(text);
+            }
+            Some(f) => match &f.org {
+                Some(o) => shared = Some((o.0.clone(), f.id.clone())),
+                None => folder = Some(f.id.clone()),
+            },
+            None => {}
+        }
+        let special = match kind {
+            Kind::Ssh => vec![("privateKey".to_owned(), Default::default())],
+            k => k.form().iter().map(|e| (e.key.to_owned(), Default::default())).collect(),
+        };
+        let password = if kind == Kind::Login { self.settings.recipe.make() } else { Default::default() };
         self.editor = Some(Editor {
-            draft: Draft { note: !login, folder, password, custom: Some(vec![]), ..Default::default() },
-            uris: String::new(), show: false, saving: false, login, stale: false, site: None, typed: Instant::now(),
+            draft: Draft { kind, folder, shared, special, password, custom: Some(vec![]), ..Default::default() },
+            uris: String::new(), show: false, saving: false, kind, stale: false, site: None, typed: Instant::now(),
         });
         self.focus = true;
     }
@@ -991,12 +1054,13 @@ impl App {
         if egui::Popup::is_any_open(ctx) {
             return;
         }
-        if self.ask.is_some() || self.show_settings || self.pairing.is_some() || self.generator.is_some() || self.revisions.is_some() || self.share.is_some() || self.show_shares || !self.ssh_asks.is_empty() || self.passkey.is_some() {
+        if self.ask.is_some() || self.show_settings || self.pairing.is_some() || self.generator.is_some() || self.revisions.is_some() || self.share.is_some() || self.new_folder.is_some() || self.show_shares || !self.ssh_asks.is_empty() || self.passkey.is_some() {
             if hit(Modifiers::NONE, Key::Escape) {
                 self.ask = None;
                 self.show_settings = false;
                 self.generator = None;
                 self.revisions = None;
+                self.new_folder = None;
                 if self.share.take().is_none() {
                     self.show_shares = false;
                 }
@@ -1030,7 +1094,7 @@ impl App {
             self.focus = true;
         }
         if hit(Modifiers::COMMAND, Key::N) {
-            self.new_item(true);
+            self.new_item(Kind::Login);
         }
         if hit(Modifiers::NONE, Key::ArrowDown) {
             self.step(1);
@@ -1436,6 +1500,7 @@ impl App {
         }
         let chosen = self.cursor_line();
         let mut clicked = None;
+        let mut add = None;
         // Only rows on screen are drawn, however large the vault is.
         let out = area.show_rows(ui, LEAF, self.lines.len(), |ui, range| {
             for n in range {
@@ -1447,9 +1512,22 @@ impl App {
                         let m = if self.finder.is_empty() { Marks::default() } else { self.finder.marks(item, folder_name(&self.folders, item)) };
                         leaf(ui, item, chosen == Some(n), glow, l.depth, &m)
                     }
-                    Node::Folder(f) => twig(ui, Icon::Folder, &self.folders[f].label, l).on_hover_text(&self.folders[f].name),
-                    Node::Root(None) => twig(ui, Icon::Person, "My vault", l),
-                    Node::Root(Some(f)) => twig(ui, Icon::Org, self.folders[f].org.as_ref().map_or("", |o| &o.1), l),
+                    Node::Folder(f) => {
+                        let f = &self.folders[f];
+                        let r = twig(ui, Icon::Folder, &f.label, l, self.at_folder.as_ref() == Some(&f.id)).on_hover_text(&f.name);
+                        r.context_menu(|ui| if let Some(what) = add_menu(ui, Some(&f.label)) {
+                            add = Some((Some(f.id.clone()), what));
+                        });
+                        r
+                    }
+                    Node::Root(None) => {
+                        let r = twig(ui, Icon::Person, "My vault", l, false);
+                        r.context_menu(|ui| if let Some(what) = add_menu(ui, None) {
+                            add = Some((None, what));
+                        });
+                        r
+                    }
+                    Node::Root(Some(f)) => twig(ui, Icon::Org, self.folders[f].org.as_ref().map_or("", |o| &o.1), l, false),
                 };
                 if resp.clicked() {
                     clicked = Some(n);
@@ -1460,9 +1538,16 @@ impl App {
         if !self.flash.is_empty() {
             ui.ctx().request_repaint();
         }
+        if let Some((at, what)) = add {
+            self.at_folder = at;
+            if self.editor.is_some() {
+                return self.say("Save or cancel your changes first.");
+            }
+            return self.add(what);
+        }
         let Some(n) = clicked else { return };
         self.at_folder = match self.lines[n].node {
-            Node::Folder(f) if self.folders[f].org.is_none() && !self.lines[n].open => Some(self.folders[f].id.clone()),
+            Node::Folder(f) => Some(self.folders[f].id.clone()),
             Node::Item(_) => self.at_folder.take(),
             _ => None,
         };
@@ -1544,16 +1629,10 @@ impl App {
         // The button is placed first, from the right, so the search box takes what is left.
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().button_padding = vec2(12.0, 8.0);
-            ui.menu_button("New", |ui| {
-                if ui.button("Login").clicked() {
-                    self.new_item(true);
-                    ui.close();
-                }
-                if ui.button("Secure note").clicked() {
-                    self.new_item(false);
-                    ui.close();
-                }
-            });
+            let place = self.at_folder.as_ref().and_then(|id| self.folders.iter().find(|f| f.id == *id)).map(|f| f.label.as_str());
+            if let Some(what) = ui.menu_button("New", |ui| add_menu(ui, place)).inner.flatten() {
+                self.add(what);
+            }
             self.search_box(ui);
         });
     }
@@ -1836,7 +1915,7 @@ impl App {
         let Some(e) = &mut self.editor else { return };
         let (mut save, mut cancel) = (false, false);
         ui.horizontal(|ui| {
-            if e.login {
+            if e.kind == Kind::Login {
                 // Show the icon once the typing stops, not for every letter.
                 let site = crate::icons::site(&e.draft.name, e.uris.lines()).filter(|_| self.settings.icons);
                 if site != e.site {
@@ -1850,10 +1929,13 @@ impl App {
                 let name = if e.draft.name.trim().is_empty() { "+" } else { &e.draft.name };
                 tile(ui.painter(), spot, name, e.site.as_deref().filter(|_| wait.is_zero()), 9);
             }
-            ui.label(RichText::new(match (&e.draft.id, e.login) {
+            ui.label(RichText::new(match (&e.draft.id, e.kind) {
                 (Some(_), _) => "Edit item",
-                (None, true) => "New login",
-                (None, false) => "New secure note",
+                (None, Kind::Login) => "New login",
+                (None, Kind::Card) => "New card",
+                (None, Kind::Identity) => "New identity",
+                (None, Kind::Ssh) => "New SSH key",
+                (None, _) => "New secure note",
             }.to_string()).font(FontId::new(22.0, FontFamily::Name("strong".into()))));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 save = ui.add_enabled(!e.saving, accent(if e.saving { "Saving…" } else { "Save" })).on_hover_text("Ctrl+S").clicked();
@@ -1872,7 +1954,21 @@ impl App {
             if std::mem::take(&mut self.focus) {
                 n.request_focus();
             }
-            if e.login {
+            match e.kind {
+                Kind::Ssh if e.draft.id.is_none() => {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Leave this empty and a new Ed25519 key is made when you save. Or paste a private key you already have.").color(muted()));
+                    if let Some((_, pem)) = e.draft.special.first_mut() {
+                        ui.add(TextEdit::multiline(&mut **pem).font(FontId::monospace(12.5)).desired_rows(6).desired_width(f32::INFINITY).margin(Margin::symmetric(9, 7))
+                            .hint_text("-----BEGIN OPENSSH PRIVATE KEY-----"));
+                    }
+                }
+                Kind::Ssh => {
+                    ui.label(RichText::new("The key itself can't be changed. Add a new one instead.").color(muted()));
+                }
+                k => own_fields(ui, k, &mut e.draft.special, &mut e.show),
+            }
+            if e.kind == Kind::Login {
                 label(ui, "Username");
                 input(ui, TextEdit::singleline(&mut e.draft.username));
                 label(ui, "Password");
@@ -1914,7 +2010,7 @@ impl App {
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if e.login && !custom.iter().any(|c| c.name.eq_ignore_ascii_case("account id"))
+                    if e.kind == Kind::Login && !custom.iter().any(|c| c.name.eq_ignore_ascii_case("account id"))
                         && ui.button("Add account ID").on_hover_text("For sign-ins that also ask for an account, such as IAM users").clicked() {
                         custom.push(Custom { name: "Account ID".into(), ..Default::default() });
                     }
@@ -1924,14 +2020,36 @@ impl App {
                 });
             }
             label(ui, "Notes");
-            input(ui, TextEdit::multiline(&mut *e.draft.notes).desired_rows(if e.login { 3 } else { 10 }));
+            input(ui, TextEdit::multiline(&mut *e.draft.notes).desired_rows(if e.kind == Kind::Note { 10 } else { 3 }));
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let name = |id: &Option<String>| id.as_ref().and_then(|f| self.folders.iter().find(|x| x.org.is_none() && x.id == *f)).map_or("No folder", |x| x.name.as_str());
-                egui::ComboBox::from_id_salt("folder").selected_text(name(&e.draft.folder)).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut e.draft.folder, None, "No folder");
-                    for x in self.folders.iter().filter(|x| x.org.is_none()) {
-                        ui.selectable_value(&mut e.draft.folder, Some(x.id.clone()), &x.name);
+                let d = &mut e.draft;
+                let at = d.shared.as_ref().map(|s| &s.1).or(d.folder.as_ref()).and_then(|id| self.folders.iter().find(|x| x.id == *id));
+                let now = at.map_or("No folder".to_owned(), |x| x.org.as_ref().map_or(x.name.clone(), |o| format!("{}: {}", o.1, x.name)));
+                egui::ComboBox::from_id_salt("folder").selected_text(now).width(240.0).truncate().height(360.0).show_ui(ui, |ui| {
+                    if ui.selectable_label(d.folder.is_none() && d.shared.is_none(), "No folder").clicked() {
+                        (d.folder, d.shared) = (None, None);
+                    }
+                    let mut org = None;
+                    for x in self.folders.iter() {
+                        let Some(o) = &x.org else {
+                            if ui.selectable_label(d.folder.as_ref() == Some(&x.id), &x.name).clicked() {
+                                (d.folder, d.shared) = (Some(x.id.clone()), None);
+                            }
+                            continue;
+                        };
+                        // Items that exist already stay with their owner.
+                        if d.id.is_some() || !x.writable {
+                            continue;
+                        }
+                        if org != Some(&o.0) {
+                            org = Some(&o.0);
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(&o.1).color(muted()).size(12.5));
+                        }
+                        if ui.selectable_label(d.shared.as_ref().is_some_and(|s| s.1 == x.id), &x.name).clicked() {
+                            (d.folder, d.shared) = (None, Some((o.0.clone(), x.id.clone())));
+                        }
                     }
                 });
                 ui.checkbox(&mut e.draft.favorite, "Favorite");
@@ -2094,6 +2212,46 @@ impl App {
     }
 
     // ---- dialogs ----
+
+    fn folder_dialog(&mut self, ctx: &egui::Context) {
+        let Some(f) = &mut self.new_folder else { return };
+        let (mut close, mut make) = (false, false);
+        let m = egui::Modal::new("folder".into()).frame(egui::Frame::window(&ctx.style()).inner_margin(20)).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(strong("New folder", 22.0));
+            label(ui, "Name");
+            let n = input(ui, TextEdit::singleline(&mut f.name));
+            if std::mem::take(&mut self.focus) {
+                n.request_focus();
+            }
+            label(ui, "Inside");
+            let own = || self.folders.iter().filter(|x| x.org.is_none());
+            let now = own().find(|x| f.parent.as_ref() == Some(&x.id)).map_or("My vault", |x| x.name.as_str());
+            egui::ComboBox::from_id_salt("parent").selected_text(now).width(ui.available_width()).truncate().show_ui(ui, |ui| {
+                ui.selectable_value(&mut f.parent, None, "My vault");
+                for x in own() {
+                    ui.selectable_value(&mut f.parent, Some(x.id.clone()), &x.name);
+                }
+            });
+            if !f.problem.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(&f.problem).color(alert()));
+            }
+            ui.add_space(12.0);
+            let ready = !f.name.trim().is_empty() && !f.busy;
+            make = (primary(ui, if f.busy { "Adding…" } else { "Add folder" }, ready) || ui.input(|i| i.key_pressed(Key::Enter))) && ready;
+            close = ui.button("Cancel").clicked();
+        });
+        if make {
+            f.busy = true;
+            f.problem.clear();
+            let parent = self.folders.iter().find(|x| f.parent.as_ref() == Some(&x.id)).map_or(String::new(), |x| format!("{}/", x.name));
+            self.h.send(Cmd::AddFolder(format!("{parent}{}", f.name.trim())));
+        }
+        if close || m.should_close() {
+            self.new_folder = None;
+        }
+    }
 
     fn generator(&mut self, ctx: &egui::Context) {
         let Some(mut pw) = self.generator.take() else { return };
@@ -2469,6 +2627,7 @@ impl App {
         self.shares_dialog(ctx);
         self.share_dialog(ctx);
         self.generator(ctx);
+        self.folder_dialog(ctx);
         self.ssh_dialog(ctx);
         if let Some((code, _)) = self.pairing.clone() {
             let mut answer = None;
@@ -2857,9 +3016,63 @@ fn shelf(ui: &mut Ui, icon: Icon, name: &str, count: Option<usize>, selected: bo
 }
 
 /// A folder, organization or vault in the tree.
-fn twig(ui: &mut Ui, icon: Icon, name: &str, l: &Line) -> egui::Response {
+/// What can be added, as a menu. `Some(None)` is a folder.
+fn add_menu(ui: &mut Ui, place: Option<&str>) -> Option<Option<Kind>> {
+    let mut pick = None;
+    ui.set_width(180.0);
+    ui.spacing_mut().item_spacing.y = 1.0;
+    if let Some(p) = place {
+        ui.add(egui::Label::new(RichText::new(format!("Add to {p}")).color(muted()).size(12.5)).truncate());
+        ui.add_space(3.0);
+    }
+    for (icon, name, kind) in [
+        (Icon::Key, "Login", Kind::Login), (Icon::Card, "Card", Kind::Card), (Icon::Person, "Identity", Kind::Identity),
+        (Icon::Note, "Secure note", Kind::Note), (Icon::Terminal, "SSH key", Kind::Ssh),
+    ] {
+        if shelf(ui, icon, name, None, false).clicked() {
+            pick = Some(Some(kind));
+        }
+    }
+    ui.separator();
+    if shelf(ui, Icon::Folder, "Folder", None, false).clicked() {
+        pick = Some(None);
+    }
+    if pick.is_some() {
+        ui.close();
+    }
+    pick
+}
+
+/// The form of a card or identity; short fields go two to a line.
+fn own_fields(ui: &mut Ui, kind: Kind, values: &mut [(String, Zeroizing<String>)], show: &mut bool) {
+    let mut one = |ui: &mut Ui, e: &Entry| {
+        let Some((_, v)) = values.iter_mut().find(|v| v.0 == e.key) else { return };
+        label(ui, e.label);
+        if e.hidden {
+            ui.push_id(e.key, |ui| secret(ui, v, show));
+        } else {
+            input(ui, TextEdit::singleline(&mut **v).hint_text(match e.key { "expMonth" => "MM", "expYear" => "YYYY", _ => "" }));
+        }
+    };
+    let form = kind.form();
+    let mut n = 0;
+    while n < form.len() {
+        if form[n].half && form.get(n + 1).is_some_and(|e| e.half) {
+            ui.columns(2, |c| {
+                one(&mut c[0], &form[n]);
+                one(&mut c[1], &form[n + 1]);
+            });
+            n += 2;
+        } else {
+            one(ui, &form[n]);
+            n += 1;
+        }
+    }
+}
+
+fn twig(ui: &mut Ui, icon: Icon, name: &str, l: &Line, chosen: bool) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), LEAF), Sense::click());
-    if resp.hovered() {
+    if resp.hovered() || chosen {
         ui.painter().rect_filled(r.shrink2(vec2(0.0, 1.0)), 7.0, raised());
     }
     guides(ui, r, l.depth);
@@ -3240,7 +3453,7 @@ mod tests {
             Item::from_raw(json!({"id": n, "type": 1, "name": k.encrypt(n.as_bytes()), "folderId": folder, "collectionIds": shared,
                 "organizationId": in_org.then_some("o"), "login": {}}), &keys).unwrap()
         };
-        let folder = |id: &str, name: &str, o: bool| Folder { id: id.into(), name: name.into(), org: o.then(|| ("o".into(), "Acme".into())), depth: 0, label: String::new() };
+        let folder = |id: &str, name: &str, o: bool| Folder { id: id.into(), name: name.into(), org: o.then(|| ("o".into(), "Acme".into())), depth: 0, label: String::new(), writable: true };
         let folders = arrange(vec![folder("w", "Work", false), folder("wd", "Work/DB", false), folder("e", "Empty", false), folder("c", "Clients", true), folder("ch", "Clients/Harbour", true)]);
         let items = vec![item("a", Some("w"), &[], false), item("b", Some("wd"), &[], false), item("loose", None, &[], false),
             item("both", None, &["c", "ch"], true), item("stray", None, &["unknown"], true)];
@@ -3261,7 +3474,7 @@ mod tests {
         let k = SymKey::generate();
         let keys = Keys { orgs: [("o".to_string(), k.clone())].into(), user: SymKey::generate() };
         let folders = arrange((0..400).map(|n| Folder { id: format!("c{n}"), name: if n % 5 == 0 { format!("Client {n}") } else { format!("Client {}/Site {n}", n - n % 5) },
-            org: Some(("o".into(), "Acme".into())), depth: 0, label: String::new() }).collect());
+            org: Some(("o".into(), "Acme".into())), depth: 0, label: String::new(), writable: true }).collect());
         let items: Vec<Item> = (0..3000).map(|n| Item::from_raw(json!({"id": format!("i{n}"), "type": 1, "name": k.encrypt(format!("Login {n}").as_bytes()),
             "organizationId": "o", "collectionIds": [format!("c{}", n % 400)], "login": {}}), &keys).unwrap()).collect();
         let all: Vec<usize> = (0..items.len()).collect();

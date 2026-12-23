@@ -17,6 +17,10 @@ fn refuse(why: &str) -> Value {
     json!({ "state": "ready", "error": why })
 }
 
+fn form(k: Kind) -> Vec<Value> {
+    k.form().iter().map(|e| json!({ "key": e.key, "label": e.label, "hidden": e.hidden, "half": e.half })).collect()
+}
+
 /// The typed boxes an item has no value for, or a different one.
 fn new_extras<'a>(i: &Item, typed: &'a [Extra]) -> Vec<&'a Extra> {
     let custom = i.custom();
@@ -153,11 +157,12 @@ impl Engine {
                     ("ssh", "SSH keys"), ("health", "Password health"), ("archive", "Archive"), ("trash", "Trash")].iter()
                     .map(|(id, name)| json!({ "id": id, "name": name, "count": count(&|i| self.on_shelf(i, id)) })).collect();
                 let folders: Vec<Value> = s.tree.iter().map(|f| json!({
-                    "id": f.id, "name": f.name, "label": f.label, "depth": f.depth,
+                    "id": f.id, "writable": f.writable, "name": f.name, "label": f.label, "depth": f.depth,
                     "count": count(&|i| self.on_shelf(i, &format!("{}:{}", if f.org.is_some() { "shared" } else { "folder" }, f.id))),
                     "org": f.org.as_ref().map(|o| &o.0), "org_name": f.org.as_ref().map(|o| &o.1),
                 })).collect();
-                json!({ "state": "ready", "shelves": shelves, "folders": folders, "leaks_checked": s.leaks_checked })
+                json!({ "state": "ready", "shelves": shelves, "folders": folders, "leaks_checked": s.leaks_checked,
+                    "forms": { "card": form(Kind::Card), "identity": form(Kind::Identity) } })
             }
             "search" => {
                 let mut on: Vec<&Item> = if r.shelf == "site" { here } else { s.items.values().filter(|i| self.on_shelf(i, &r.shelf)).collect() };
@@ -227,7 +232,7 @@ impl Engine {
                     "passkeys": i.passkeys().iter().map(|p| json!({ "site": p.rp, "user": p.user_name, "created": p.created })).collect::<Vec<_>>(),
                     "history": i.history().iter().map(|h| json!({ "password": h.0.as_str(), "date": h.1 })).collect::<Vec<_>>(),
                     "created": created, "changed": changed, "password_changed": password_changed,
-                    "custom": i.custom(), "folder": i.folder, "collections": i.collections, "favorite": i.favorite, "trashed": i.trashed, "can_edit": i.can_edit, "here": fits(i),
+                    "custom": i.custom(), "special": i.special(), "folder": i.folder, "collections": i.collections, "favorite": i.favorite, "trashed": i.trashed, "can_edit": i.can_edit, "here": fits(i),
                     "problem": i.broken.as_ref().map(|e| e.to_string()),
                     "health": s.health.get(&i.id).filter(|h| h.urgency() > 0).map(Health::text),
                 })
@@ -264,13 +269,24 @@ impl Engine {
                 if item.is_some_and(|i| i.reprompt) {
                     return refuse(PROTECTED);
                 }
+                let kind = match e.kind.as_str() {
+                    "note" => Kind::Note, "card" => Kind::Card, "identity" => Kind::Identity, "ssh" => Kind::Ssh, _ => Kind::Login,
+                };
+                let shared = match e.shared.as_ref().filter(|c| !c.is_empty()) {
+                    Some(c) => match s.tree.iter().find(|f| f.id == *c && f.writable).and_then(|f| f.org.as_ref()) {
+                        Some(o) => Some((o.0.clone(), c.clone())),
+                        None => return refuse("You can't add items to that folder."),
+                    },
+                    None => None,
+                };
                 let draft = Draft {
-                    id: (!r.item.is_empty()).then(|| r.item.clone()), note: e.note, name: e.name.clone(), username: e.username.clone(),
+                    id: (!r.item.is_empty()).then(|| r.item.clone()), kind, shared, special: e.special.clone(), name: e.name.clone(), username: e.username.clone(),
                     password: e.password.clone(), totp: e.totp.clone(), uris: e.uris.clone(), notes: e.notes.clone(),
                     folder: e.folder.clone().filter(|f| !f.is_empty()), favorite: e.favorite, custom: e.custom.clone(),
                 };
                 self.store_for(draft, reply)
             }
+            "add_folder" => { self.add_folder(r.name.clone(), reply.take()); Value::Null }
             "trash" | "restore" => {
                 let Some(i) = item else { return refuse("That item is gone.") };
                 if i.reprompt || !i.can_edit {

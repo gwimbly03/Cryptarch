@@ -15,6 +15,60 @@ function el(tag, props = {}, ...kids) {
 }
 const button = (text, click, className = "") => el("button", { type: "button", className, on: { click } }, text);
 
+// Line icons on a 24 by 24 grid, in the style of the app's own.
+const ICONS = {
+  search: "M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13M15.3 15.3L20 20",
+  plus: "M12 5v14M5 12h14",
+  back: "M14.5 5.5L8 12l6.5 6.5",
+  chevron: "M9 5l7 7l-7 7",
+  copy: "M10.5 9h8A1.5 1.5 0 0 1 20 10.5v8a1.5 1.5 0 0 1-1.5 1.5h-8A1.5 1.5 0 0 1 9 18.500v-8A1.5 1.5 0 0 1 10.5 9M15 9V5.500A1.5 1.5 0 0 0 13.5 4h-8A1.5 1.5 0 0 0 4 5.500v8A1.5 1.5 0 0 0 5.5 15H9",
+  check: "M5 12.500l4.5 4.500L19 7.5",
+  eye: "M2.5 12C5 7.5 8.3 5.5 12 5.500s7 2 9.5 6.500c-2.5 4.5-5.8 6.5-9.5 6.500S5 16.5 2.5 12M12 9.200a2.8 2.8 0 1 0 0 5.600a2.8 2.8 0 1 0 0-5.6",
+  hide: "M2.5 12C5 7.5 8.3 5.5 12 5.500s7 2 9.5 6.500c-2.5 4.5-5.8 6.5-9.5 6.500S5 16.5 2.5 12M12 9.200a2.8 2.8 0 1 0 0 5.600a2.8 2.8 0 1 0 0-5.600M5 19.500L19 4.5",
+  open: "M13.5 4.500h6v6M19.5 4.500L11 13M18 14v4a1.5 1.5 0 0 1-1.5 1.500H6A1.5 1.5 0 0 1 4.5 18V7.500A1.5 1.5 0 0 1 6 6h4",
+  star: "M12 4l2.450 5.100l5.550.7l-4.1 3.850l1.050 5.500L12 16.450L7.050 19.150l1.050-5.500L4 9.800l5.550-.7z",
+  pencil: "M4.5 19.500l1-4L16 5a1.8 1.8 0 0 1 2.6 0l.4.4a1.8 1.8 0 0 1 0 2.600L8.5 18.500zM14 7l3 3",
+  link: "M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.300l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.700l1-1",
+  trash: "M4.5 7h15M9.5 7V4.500h5V7M6.5 7l.8 12.500h9.400L17.5 7M10.3 10.500v5.500M13.7 10.500v5.5",
+  key: "M8 11.500a4 4 0 1 0 0 8a4 4 0 1 0 0-8M11 12.700L19.5 4.200M15.5 8.200l3 3M18 5.700l2 2",
+  dice: "M6.5 4h11A2.5 2.5 0 0 1 20 6.500v11a2.5 2.5 0 0 1-2.5 2.500h-11A2.5 2.5 0 0 1 4 17.500v-11A2.5 2.5 0 0 1 6.5 4M8.7 8.700v.01M15.3 8.700v.01M12 12v.01M8.7 15.300v.01M15.3 15.300v.01",
+  sync: "M19.5 11A7.7 7.7 0 0 0 5.8 7.500L4.5 9M4.5 4.500V9H9M4.5 13a7.7 7.7 0 0 0 13.7 3.500l1.3-1.500M19.5 19.500V15H15",
+  more: "M5.5 12v.01M12 12v.01M18.5 12v.01",
+  lock: "M6.5 11h11A1.5 1.5 0 0 1 19 12.500v6a1.5 1.5 0 0 1-1.5 1.500h-11A1.5 1.5 0 0 1 5 18.500v-6A1.5 1.5 0 0 1 6.5 11M8 11V8a4 4 0 0 1 8 0v3",
+  folder: "M4 17.500v-11A1.5 1.5 0 0 1 5.5 5H9l2 2.500h7.500A1.5 1.5 0 0 1 20 9v8.500a1.5 1.5 0 0 1-1.5 1.500h-13A1.5 1.5 0 0 1 4 17.5",
+  person: "M12 4.500a3.7 3.7 0 1 0 0 7.400a3.7 3.7 0 1 0 0-7.400M5 19.500c.5-3.5 3.3-5 7-5s6.5 1.5 7 5",
+  org: "M5 19.500v-14h8v14M13 10h6v9.500M3.5 19.500h17M8 9h2M8 12.500h2M8 16h2M16 13.500v.01M16 16.500v.01",
+  card: "M4.5 5.5h15A1.5 1.5 0 0 1 21 7v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17V7a1.5 1.5 0 0 1 1.5-1.5M3 10h18M6.500 14.5h3",
+  note: "M6.5 3.5h11A1.5 1.5 0 0 1 19 5v14a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1.5-1.5M8.500 8.500h7M8.500 12h7M8.500 15.500h4",
+  terminal: "M4.5 4.5h15A1.5 1.5 0 0 1 21 6v12a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18V6a1.5 1.5 0 0 1 1.5-1.5M7 9l3 3l-3 3M12.500 15H17",
+  save: "M12 4v10M7.5 10L12 14.500l4.5-4.500M5 19h14",
+};
+const NS = "http://www.w3.org/2000/svg";
+function svg(tag, props, ...kids) {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(props)) e.setAttribute(k, v);
+  e.append(...kids);
+  return e;
+}
+const icon = (name, cls) => svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true", ...(cls && { class: cls }) }, svg("path", { d: ICONS[name] }));
+const tool = (name, label, click, className = "") => el("button", { type: "button", className: `icon ${className}`, title: label, "aria-label": label, on: { click } }, icon(name));
+// Shows on the button itself that the copy worked.
+function copied(b) {
+  b.replaceChildren(icon("check"));
+  b.classList.add("done");
+  toast("Copied");
+  setTimeout(() => { b.replaceChildren(icon("copy")); b.classList.remove("done"); }, 1400);
+}
+const copier = (work, label = "Copy") => tool("copy", label, async (e) => {
+  const b = e.currentTarget;
+  if (await work()) copied(b);
+});
+// The app's mark: two broken rings around a keyhole.
+const emblem = () => svg("svg", { viewBox: "0 0 64 64", class: "mark", "aria-hidden": "true" },
+  svg("g", { class: "outer" }, svg("circle", { cx: 32, cy: 32, r: 28, pathLength: 360, "stroke-dasharray": "96 24", transform: "rotate(-78 32 32)", stroke: "var(--text)", "stroke-width": 6.4 })),
+  svg("g", { class: "inner" }, svg("circle", { cx: 32, cy: 32, r: 19, pathLength: 360, "stroke-dasharray": "140 40", transform: "rotate(-20 32 32)", stroke: "var(--bar)", "stroke-width": 4.2 })),
+  svg("path", { d: "M32 23a5.8 5.8 0 0 1 2.4 11L36.8 42.200h-9.600L29.6 34A5.8 5.8 0 0 1 32 23", fill: "var(--spark)", stroke: "none" }));
+
 let toastTimer;
 function toast(text) {
   $("toast").textContent = text;
@@ -108,21 +162,51 @@ let rows = [];
 let on = 0;
 let current = null;
 let folders = [];
+let forms = {};
+// The folder opened last in the tree, where new items go.
+let chosen = null;
 let pairing = false;
 let clock = 0;
 
+// The dock button that each view belongs to.
+const HOME = { generator: "gen", shares: "links", share: "links", shared: "links" };
 function show(name, ...kids) {
   view = name;
   clearInterval(clock);
+  document.body.dataset.view = name;
+  delete document.body.dataset.form;
+  $("bar").replaceChildren();
+  $("foot").replaceChildren();
+  for (const b of $("dock").children) {
+    if (b.id === (HOME[name] ?? "vault")) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+  }
   main.replaceChildren(...kids.filter(Boolean));
   main.scrollTop = 0;
 }
+// The bar above everything but the list: a way back, a title and actions.
+function bar(back, title, ...acts) {
+  $("bar").replaceChildren(tool("back", "Back", back), el("strong", {}, title), ...acts.filter(Boolean));
+}
+// Buttons that stay put below the page.
+const foot = (...kids) => $("foot").replaceChildren(...kids.filter(Boolean));
+// A form takes the whole window, so nothing half typed is left by accident.
+function form(submit, ...kids) {
+  return el("form", { id: "form", on: { submit: (e) => { e.preventDefault(); submit(); } } }, ...kids);
+}
+function submitter(text) {
+  const b = el("button", { className: "go wide" }, text);
+  b.setAttribute("form", "form");
+  document.body.dataset.form = "";
+  return b;
+}
+const group = (...kids) => el("div", { className: "group" }, ...kids);
 
 async function refresh() {
   const s = await send("status");
   if (!s) return;
   const before = status;
   status = s;
+  document.body.dataset.state = s.state;
   theme(s.theme);
   if (s.state === "ready") {
     // Another account in the app means another vault: start over, forms included.
@@ -135,14 +219,13 @@ async function refresh() {
     }
     return;
   }
-  for (const id of ["query", "nav", "new", "menu"]) $(id).hidden = true;
-  $("title").hidden = false;
+  $("menu").hidden = true;
   if (before.state === s.state && view === "message") return;
   message();
 }
 
 function message() {
-  const say = (lead, text, ...rest) => show("message", el("p", { className: "lead" }, lead), el("p", {}, text), ...rest);
+  const say = (lead, text, ...rest) => show("message", el("div", { className: "hello" }, emblem(), el("p", { className: "lead" }, lead), el("p", {}, text), ...rest));
   const open = () => send("show");
   switch (status.state) {
     case "locked":
@@ -162,17 +245,16 @@ function message() {
 }
 
 async function start() {
-  for (const id of ["query", "nav", "new"]) $(id).hidden = false;
-  $("title").hidden = true;
+  $("query").value = "";
   shelf = status.here ? "site" : "all";
   await shelves();
   await list();
-  $("query").focus();
 }
 
 async function shelves() {
   const r = await send("shelves");
   folders = r?.folders ?? [];
+  forms = r?.forms ?? {};
   const options = [el("option", { value: "all" }, "All items")];
   options.push(el("option", { value: "tree" }, "Folders"));
   if (status.host) options.unshift(el("option", { value: "site" }, `This site (${status.here ?? 0})`));
@@ -197,24 +279,59 @@ async function list(keep) {
   if (shelf === "tree" && !query.trim()) return tree(keep, mine);
   // Typing searches the whole vault, not only this site.
   const r = await send("search", { query, shelf: query.trim() && (shelf === "site" || shelf === "tree") ? "all" : shelf });
-  if (mine !== asked || r?.state !== "ready") return;
+  if (r?.state !== "ready") return;
+  // Below this site's logins comes everything else, so there is no dead end.
+  const here = shelf === "site" && !query.trim();
+  const rest = here ? await send("search", { query: "", shelf: "all" }) : null;
+  const count = r.rows.length;
+  if (rest?.rows) {
+    const seen = new Set(r.rows.map((x) => x.id));
+    r.rows = [...r.rows, ...rest.rows.filter((x) => !seen.has(x.id))];
+    r.total = rest.total;
+  }
+  if (mine !== asked) return;
   const was = keep ? rows[on]?.id : null;
   rows = r.rows;
   on = Math.max(0, rows.findIndex((x) => x.id === was));
   const kids = rows.map(row);
+  if (here) {
+    if (kids.length > count) kids.splice(count, 0, el("h2", {}, count ? "Everything else" : "All items"));
+    if (!count) kids.unshift(el("p", { className: "small", style: "margin:4px 8px 0" }, `No logins saved for ${status.host} yet.`));
+  }
   if (shelf === "health") kids.unshift(health());
-  if (!rows.length) kids.push(el("p", {}, query ? "Nothing matches, even allowing for typos." : shelf === "health" ? "No problems found." : "Nothing here yet."));
-  if (r.total > rows.length) kids.push(el("p", { className: "small" }, `Showing ${rows.length} of ${r.total}. Type to narrow it down.`));
-  const top = main.scrollTop;
+  if (!rows.length) kids.push(el("p", { className: "empty" }, query ? "Nothing matches, even allowing for typos." : shelf === "health" ? "No problems found." : "Nothing here yet."));
+  if (r.total > rows.length) kids.push(el("p", { className: "small", style: "margin:12px 8px 0" }, `Showing ${rows.length} of ${r.total}. Type to narrow it down.`));
+  land(kids, keep);
+}
+// Put the list on screen; coming back from an item returns to the same place.
+let place = 0;
+function land(kids, keep) {
+  const top = view === "list" ? main.scrollTop : place;
+  const back = view !== "list";
   show("list", ...kids);
   if (keep) main.scrollTop = top;
   mark();
+  if (back) $("query").focus();
 }
 function row(x) {
   return el("div", { className: "row", role: "option", on: { click: () => item(x.id) } },
     tile(x.name, x.site, x.id),
     el("span", {}, el("b", {}, ...marked(x.name, x.name_at)), el("small", {}, x.label ? `${x.label}: ` : "", ...marked(x.line, x.line_at))),
+    x.login && !x.protected && copyPassword(x),
     x.here && !x.protected ? button("Fill", (e) => { e.stopPropagation(); fill(x); }, "fill") : null);
+}
+
+// Seen on the row under the pointer, for the thing people come here for most.
+function copyPassword(x) {
+  const b = tool("key", "Copy password", async (e) => {
+    e.stopPropagation();
+    if (!(await run("copy", { item: x.id, field: "password" }))) return;
+    b.replaceChildren(icon("check"));
+    b.classList.add("done");
+    toast("Password copied");
+    setTimeout(() => { b.replaceChildren(icon("key")); b.classList.remove("done"); }, 1400);
+  });
+  return b;
 }
 
 // Folders with their items inside. Vaults start open, folders start closed,
@@ -224,11 +341,12 @@ async function tree(keep, mine) {
   const inside = async (name) => (await send("search", { shelf: name }))?.rows ?? [];
   const found = [];
   const out = [];
-  const branch = (key, label, depth, open, count) => el("button", { className: "twig", type: "button", "aria-expanded": open, style: `padding-left:${8 + depth * 16}px`, on: { click: () => {
+  const branch = (key, label, depth, open, count, kind = "folder") => el("button", { className: kind === "folder" && key === chosen ? "twig chosen" : "twig", type: "button", "aria-expanded": open, style: `padding-left:${8 + depth * 16}px`, on: { click: () => {
     if (!opened.delete(key)) opened.add(key);
+    chosen = kind === "folder" ? key : null;
     sessionStorage.opened = JSON.stringify([...opened]);
     list(true);
-  } } }, el("span", { className: "arrow" }, open ? "\u25be" : "\u25b8"), el("span", { className: "name" }, label), el("small", {}, count || ""));
+  } } }, icon("chevron", "arrow"), icon(kind), el("span", { className: "name" }, label), el("small", {}, count || ""));
   const leaves = (all, depth) => all.forEach((x) => {
     found.push(x);
     const e = row(x);
@@ -239,7 +357,7 @@ async function tree(keep, mine) {
     const group = folders.filter((f) => f.org === org);
     const key = `closed:${org ?? ""}`;
     const open = !opened.has(key);
-    out.push(branch(key, org ? group[0].org_name : "My vault", 0, open));
+    out.push(branch(key, org ? group[0].org_name : "My vault", 0, open, 0, org ? "org" : "person"));
     out.at(-1).classList.add("root");
     if (!open) continue;
     const walk = async (n) => {
@@ -261,18 +379,15 @@ async function tree(keep, mine) {
   const was = keep ? rows[on]?.id : null;
   rows = found;
   on = Math.max(0, rows.findIndex((x) => x.id === was));
-  const top = main.scrollTop;
-  show("list", ...out);
-  if (keep) main.scrollTop = top;
-  mark();
+  land(out, keep);
 }
 
 function mark() {
   main.querySelectorAll(".row").forEach((e, n) => e.classList.toggle("on", n === on));
 }
 function health() {
-  return el("div", { className: "field" }, el("div", {},
-    el("p", { className: "small" }, "To find leaked passwords, check them with Have I Been Pwned. Only the first 5 characters of each password's hash are sent."),
+  return el("div", { className: "group", style: "padding:12px 13px" }, el("div", {},
+    el("p", { className: "small", style: "margin-bottom:9px" }, "To find leaked passwords, check them with Have I Been Pwned. Only the first 5 characters of each password's hash are sent."),
     button("Check for leaks", async (e) => { e.target.textContent = "Checking…"; e.target.disabled = true; await run("leaks"); })));
 }
 
@@ -280,16 +395,31 @@ async function fill(x, anyway) {
   const r = await send("fill", { item: x.id, anyway });
   if (r?.ok) return window.close();
   if (r?.elsewhere) {
-    return show("confirm", el("p", { className: "lead" }, `${x.name} isn't saved for ${status.host}`),
-      el("p", {}, "Fake sites often look like the real one. Check the address before you go on."),
-      el("div", { className: "acts" }, button("Go back", () => item(x.id), "go"), button("Fill in anyway", () => fill(x, true), "bad")));
+    show("confirm", el("p", { className: "lead", style: "font-size:16px" }, `${x.name} isn't saved for ${status.host}`),
+      el("p", {}, "Fake sites often look like the real one. Check the address before you go on."));
+    bar(() => item(x.id), "Different site");
+    return foot(button("Fill in anyway", () => fill(x, true), "bad wide"), button("Go back", () => item(x.id), "go wide"));
   }
   toast(r?.error ?? "That didn't work. Try again.");
 }
 
 // ---- one item ----
 
+// An eye that calls back with whether to show the secret.
+function peek(change) {
+  let open = false;
+  const b = tool("eye", "Show", () => {
+    open = !open;
+    b.replaceChildren(icon(open ? "hide" : "eye"));
+    b.title = open ? "Hide" : "Show";
+    b.setAttribute("aria-label", b.title);
+    change(open);
+  });
+  return b;
+}
+
 async function item(id, quiet) {
+  if (view === "list") place = main.scrollTop;
   const r = await send("item", { item: id });
   if (!r || r.state !== "ready") return;
   if (r.error && !r.protected) {
@@ -297,23 +427,19 @@ async function item(id, quiet) {
     return list();
   }
   current = r.id = id;
-  const back = button("Back", () => list(true), "quiet");
+  const back = () => list(true);
   const head = el("div", { className: "head" }, tile(r.name, r.site, id), el("div", {}, el("h1", {}, r.name),
     el("small", {}, [r.kind, folders.filter((f) => f.id === r.folder || r.collections?.includes(f.id)).map((f) => (f.org ? `${f.org_name}: ${f.name}` : f.name)).join(", ")].filter(Boolean).join(" in "))));
   if (r.protected) {
-    return show("item", back, head, el("p", {}, "This item asks for your master password, so it only opens in the app."), button("Open in Cryptarch", () => send("show_item", { item: id }), "go wide"));
+    show("item", head, el("p", {}, "This item asks for your master password, so it only opens in the app."), button("Open in Cryptarch", () => send("show_item", { item: id }), "go wide"));
+    return bar(back, "");
   }
-  const copy = (field) => button("Copy", async () => (await run("copy", { item: id, field })) && toast("Copied"), "quiet");
-  const line = (label, value, field, hidden, ...extra) => {
+  const copy = (field, label) => copier(() => run("copy", { item: id, field }), `Copy ${label.toLowerCase()}`);
+  const line = (label, value, field, hidden, problem, ...extra) => {
     if (!value) return null;
     const out = el("output", { className: hidden ? "mono" : "" }, hidden ? "••••••••••••" : value);
-    let open = !hidden;
-    const eye = hidden && button("Show", (e) => {
-      open = !open;
-      out.replaceChildren(...(open ? colored(value) : ["••••••••••••"]));
-      e.target.textContent = open ? "Hide" : "Show";
-    }, "quiet");
-    return el("div", { className: "field" }, el("div", {}, el("small", {}, label), out), ...extra, eye, field !== null && copy(field));
+    const eye = hidden && peek((now) => out.replaceChildren(...(now ? colored(value) : ["••••••••••••"])));
+    return el("div", { className: "field" }, el("div", {}, el("small", {}, label), out, problem && el("small", { className: "bad" }, problem)), ...extra, eye, field !== null && copy(field, label));
   };
   let code = null;
   if (r.code) {
@@ -333,7 +459,7 @@ async function item(id, quiet) {
       void bar.offsetWidth;
       bar.style.animation = `run ${ms}ms linear ${-age}ms forwards, heat ${ms}ms linear ${-age}ms forwards`;
     };
-    code = el("div", { className: "field code" }, el("div", {}, el("small", {}, "One-time code"), out), left, copy("code"), el("div", { className: "track" }, bar));
+    code = el("div", { className: "field code" }, el("div", {}, el("small", {}, "One-time code"), out), left, copy("code", "code"), el("div", { className: "track" }, bar));
     code.tick = () => {
       if (Date.now() >= ends) {
         now = next;
@@ -350,40 +476,36 @@ async function item(id, quiet) {
     draw();
     code.tick();
   }
-  let sure = false;
-  const acts = r.trashed ? [button("Restore", async () => (await run("restore", { item: id })) && list())] : [
-    r.login && status.host && button("Fill", () => fill({ id, name: r.name }), "go"),
-    r.can_edit && button("Edit", () => edit(r)),
-    r.login && r.password && button("Share", () => share({ id, name: r.name })),
-    r.can_edit && button(r.favorite ? "Unfavorite" : "Favorite", async () => {
-      if (await run("edit", { item: id, draft: draftOf({ ...r, favorite: !r.favorite }) })) item(id);
-    }),
-    r.can_edit && button("Delete", async (e) => {
-      if (!sure) {
-        sure = true;
-        e.target.textContent = "Move to trash?";
-        e.target.className = "bad";
-      } else if (await run("trash", { item: id })) {
+  const acts = r.trashed ? [] : [
+    r.can_edit && tool("star", r.favorite ? "Remove from favorites" : "Add to favorites", async () => {
+      if (await run("edit", { item: id, draft: draftOf({ ...r, favorite: !r.favorite }) })) item(id, true);
+    }, r.favorite ? "lit" : ""),
+    r.login && r.password && tool("link", "Share", () => share({ id, name: r.name })),
+    r.can_edit && tool("pencil", "Edit", () => edit(r)),
+    r.can_edit && tool("trash", "Delete", () => foot(el("p", {}, "Move this to the trash?"), button("Keep", () => foot()), button("Delete", async () => {
+      if (await run("trash", { item: id })) {
         toast("Moved to trash");
-        list();
+        list(true);
       }
-    }),
+    }, "bad"))),
   ];
   const web = (u) => (/^https?:\/\//.test(u) ? u : u.includes("://") ? null : `https://${u}`);
   const top = main.scrollTop;
-  show("item", back, head, el("div", { className: "acts" }, ...acts.filter(Boolean)),
+  const site = !r.trashed && r.login && status.host;
+  show("item", head,
+    r.trashed && button("Restore", async () => (await run("restore", { item: id })) && list(true), "go wide"),
+    site && button(r.here ? "Fill in on this page" : `Fill in on ${status.host}`, () => fill({ id, name: r.name }), r.here ? "go wide" : "wide"),
+    (site || r.trashed) && el("div", { style: "height:12px" }),
     r.problem && el("p", { className: "bad" }, r.problem),
-    line("Username", r.username, "username"),
-    line("Password", r.password, "password", true),
-    r.health && el("p", { className: "bad small" }, r.health),
-    code,
-    ...r.uris.map((u) => line("Website", u, null, false, web(u) && button("Open", () => chrome.tabs.create({ url: web(u) }), "quiet"))),
-    ...(r.passkeys ?? []).map((k) => line("Passkey", `${k.user || "Account"} on ${k.site}${k.created ? `, saved ${when(k.created)}` : ""}`, null, false)),
-    ...r.fields.map((f, n) => line(f.label, f.value, String(n), f.hidden)),
-    r.login && r.password && el("div", { className: "acts", style: "margin:10px 0 0" },
+    group(line("Username", r.username, "username"), line("Password", r.password, "password", true, r.health), code),
+    group(...r.uris.map((u) => line("Website", u, null, false, null, web(u) && tool("open", "Open website", () => chrome.tabs.create({ url: web(u) }))))),
+    group(...(r.passkeys ?? []).map((k) => line("Passkey", `${k.user || "Account"} on ${k.site}${k.created ? `, saved ${when(k.created)}` : ""}`, null, false)),
+      ...r.fields.map((f, n) => line(f.label, f.value, String(n), f.hidden))),
+    group(line("Notes", r.notes, "notes")),
+    r.login && r.password && el("div", { className: "after" },
       button(r.history.length ? `Revisions (${r.history.length})` : "Revisions", () => revisions(r)),
-      el("small", {}, r.password_changed ? `Password changed ${when(r.password_changed)}` : r.changed ? `Last changed ${when(r.changed)}` : "")),
-    line("Notes", r.notes, "notes"));
+      el("small", {}, r.password_changed ? `Password changed ${when(r.password_changed)}` : r.changed ? `Last changed ${when(r.changed)}` : "")));
+  bar(back, "", ...acts);
   if (quiet) main.scrollTop = top;
   if (code) clock = setInterval(code.tick, 100);
 }
@@ -395,14 +517,9 @@ const when = (d) => (d ? new Date(d).toLocaleDateString(undefined, { dateStyle: 
 function revisions(r) {
   const one = (label, password, field, extra) => {
     const out = el("output", { className: "mono" }, "••••••••••••");
-    let open = false;
-    return el("div", { className: "field", style: "flex-wrap:wrap" }, el("div", { style: "flex-basis:100%" }, el("small", {}, label), out),
-      button("Show", (e) => {
-        open = !open;
-        out.replaceChildren(...(open ? colored(password) : ["••••••••••••"]));
-        e.target.textContent = open ? "Hide" : "Show";
-      }, "quiet"),
-      button("Copy", async () => (await run("copy", { item: r.id, field })) && toast("Copied"), "quiet"), extra);
+    return el("div", { className: "field" }, el("div", {}, el("small", {}, label), out), extra,
+      peek((open) => out.replaceChildren(...(open ? colored(password) : ["••••••••••••"]))),
+      copier(() => run("copy", { item: r.id, field })));
   };
   const restore = (h) => {
     let sure = false;
@@ -417,23 +534,24 @@ function revisions(r) {
         toast("Restored");
         item(r.id);
       }
-    }, "quiet");
+    });
   };
   const since = r.history[0]?.date ?? r.password_changed ?? r.created;
-  show("revisions", button("Back", () => item(r.id), "quiet"), el("h1", { style: "margin:4px 0 2px" }, "Password revisions"), el("p", {}, r.name),
-    one(`Current, since ${when(since)}`, r.password, "password"),
-    ...r.history.map((h, n) => one(`Replaced ${when(h.date)}`, h.password, `old:${n}`, r.can_edit && !r.trashed && restore(h))),
-    el("p", { className: "small", style: "margin-top:10px" }, r.history.length
+  show("revisions", el("p", { style: "margin-left:2px" }, r.name),
+    group(one(`Current, since ${when(since)}`, r.password, "password")),
+    group(...r.history.map((h, n) => one(`Replaced ${when(h.date)}`, h.password, `old:${n}`, r.can_edit && !r.trashed && restore(h)))),
+    el("p", { className: "small", style: "margin-left:2px" }, r.history.length
       ? "Bitwarden keeps the last 5 passwords. Restoring one only changes it here, not on the website."
       : "No earlier passwords yet. They appear here once the password is changed."));
+  bar(() => item(r.id), "Password revisions");
 }
 
 // ---- adding and editing ----
 
-const draftOf = (r) => ({ note: !r.login, name: r.name, username: r.username, password: r.password, totp: r.totp, uris: r.uris, notes: r.notes, folder: r.folder, favorite: r.favorite });
+const draftOf = (r) => ({ name: r.name, username: r.username, password: r.password, totp: r.totp, uris: r.uris, notes: r.notes, folder: r.folder, favorite: r.favorite });
 
 // Custom fields, such as an account ID.
-function customEditor(start) {
+function customEditor(start, login) {
   const rows = [];
   const wrap = el("div");
   const holder = el("div");
@@ -441,25 +559,75 @@ function customEditor(start) {
     const name = el("input", { value: c.name, placeholder: "Name", "aria-label": "Field name", autocomplete: "off", style: "width:38%" });
     const value = el("input", { value: c.value, placeholder: "Value", "aria-label": "Field value", autocomplete: "off", type: c.hidden ? "password" : "text", style: "flex:1;min-width:0;width:0" });
     const row = { get: () => ({ name: name.value, value: value.value, hidden: c.hidden, index: c.index ?? null }) };
-    const line = el("div", { className: "acts", style: "flex-wrap:nowrap;margin:0 0 6px" }, name, value, button("Remove", () => {
+    const line = el("div", { className: "acts", style: "flex-wrap:nowrap;margin:0 0 6px" }, name, value, tool("trash", "Remove this field", () => {
       rows.splice(rows.indexOf(row), 1);
       line.remove();
-    }, "quiet"));
+    }));
     rows.push(row);
     holder.append(line);
     return name.value ? value : name;
   };
   start.forEach(add);
-  wrap.append(el("label", {}, "More fields"), holder, el("div", { className: "acts", style: "margin:0" },
-    button("Add account ID", () => add({ name: "Account ID", value: "" }).focus()), button("Add field", () => add({ name: "", value: "" }).focus())));
+  wrap.append(el("label", {}, "More fields"), holder, el("div", { className: "acts", style: "margin:0" }, ...[
+    login && button("Add account ID", () => add({ name: "Account ID", value: "" }).focus()), button("Add field", () => add({ name: "", value: "" }).focus())].filter(Boolean)));
   return [wrap, () => rows.map((x) => x.get())];
 }
 
-async function edit(r) {
+const TYPES = [["login", "key", "Login"], ["card", "card", "Card"], ["identity", "person", "Identity"], ["note", "note", "Secure note"], ["ssh", "terminal", "SSH key"]];
+const typeOf = (r) => TYPES.find((t) => t[2] === r.kind)?.[0] ?? "other";
+
+// The folder on screen, if one is.
+function here() {
+  const id = shelf === "tree" ? chosen : /^(folder|shared):/.test(shelf) ? shelf.slice(7) : null;
+  return folders.find((f) => f.id === id);
+}
+
+function addMenu() {
+  const at = here();
+  const entry = (name, text, act) => el("button", { type: "button", on: { click: () => { toMenu(null); act(); } } }, icon(name), text);
+  toMenu($("new"),
+    at && el("p", { className: "small" }, `Add to ${at.label}`),
+    ...TYPES.map(([type, name, text]) => entry(name, text, () => edit(null, type))),
+    el("hr"), entry("folder", "Folder", addFolder));
+}
+
+function addFolder() {
+  const mine = folders.filter((f) => !f.org);
+  const name = el("input", { id: "n-name", autocomplete: "off" });
+  const parent = el("select", { id: "n-in" }, el("option", { value: "" }, "My vault"), ...mine.map((f) => el("option", { value: f.name }, f.name)));
+  const at = here();
+  parent.value = at && !at.org ? at.name : "";
+  const back = () => list(true);
+  show("edit", form(async () => {
+    add.disabled = true;
+    const r = await run("add_folder", { name: `${parent.value ? `${parent.value}/` : ""}${name.value}` });
+    add.disabled = false;
+    if (!r) return;
+    toast("Folder added");
+    await shelves();
+    // Show it in the tree, with the folders around it open.
+    const made = folders.find((f) => f.id === r.saved);
+    for (const f of folders) if (!f.org && made?.name.startsWith(`${f.name}/`)) opened.add(f.id);
+    opened.delete("closed:");
+    chosen = r.saved;
+    $("shelf").value = shelf = "tree";
+    $("query").value = "";
+    list();
+  }, el("div", {}, el("label", { for: "n-name" }, "Name"), name), el("div", {}, el("label", { for: "n-in" }, "Inside"), parent)));
+  bar(back, "New folder");
+  const add = submitter("Add folder");
+  foot(button("Cancel", back, "wide"), add);
+  name.focus();
+}
+
+async function edit(r, type) {
   const fresh = !r;
+  type ??= typeOf(r);
+  const at = fresh && here();
+  if (at && !at.writable) toast(`You can't add to ${at.label}, so this goes in your own vault.`);
   if (fresh) {
-    const g = await run("generate");
-    r = { login: true, name: "", username: "", password: g?.password ?? "", totp: "", uris: status.host ? [`https://${status.host}`] : [], notes: "", folder: null, favorite: false };
+    const g = type === "login" && await run("generate");
+    r = { login: type === "login", name: "", username: "", password: g?.password ?? "", totp: "", uris: status.host && g ? [`https://${status.host}`] : [], notes: "", folder: null, favorite: false };
   }
   const box = (label, tag, props) => {
     const id = `f-${label.replace(/\W/g, "")}`;
@@ -472,44 +640,57 @@ async function edit(r) {
   const [uris, urisBox] = box("Websites, one per line", "textarea", { value: r.uris.join("\n"), rows: 2 });
   const [totp, totpBox] = box("One-time code secret", "input", { value: r.totp, type: "password" });
   const [notes, notesBox] = box("Notes", "textarea", { value: r.notes, rows: 3 });
-  const folder = el("select", { "aria-label": "Folder" }, el("option", { value: "" }, "No folder"), ...folders.filter((f) => !f.org).map((f) => el("option", { value: f.id }, f.name)));
-  folder.value = r.folder ?? "";
+  // New items can also go straight into an organization's folder.
+  const folder = el("select", { id: "f-folder" }, el("option", { value: "" }, "No folder"));
+  for (const org of new Set(folders.map((f) => f.org))) {
+    const group = folders.filter((f) => f.org === org && (!org || (fresh && f.writable))).map((f) => el("option", { value: `${org ? "shared" : "folder"}:${f.id}` }, f.name));
+    if (group.length) folder.append(el("optgroup", { label: org ? folders.find((f) => f.org === org).org_name : "My folders" }, ...group));
+  }
+  folder.value = at?.writable ? `${at.org ? "shared" : "folder"}:${at.id}` : r.folder ? `folder:${r.folder}` : "";
   const star = el("input", { type: "checkbox", checked: r.favorite });
-  const eye = button("Show", () => {
-    const open = pass.type === "password";
-    pass.type = totp.type = open ? "text" : "password";
-    eye.textContent = open ? "Hide" : "Show";
-  });
+  const eye = (e) => peek((open) => (e.type = open ? "text" : "password"));
   const options = el("div", { hidden: true });
-  passBox.append(el("div", { className: "acts", style: "margin:6px 0 0" }, eye, button("Generate", async () => {
+  const inside = (box, e, ...tools) => box.append(el("div", { className: "with" }, e, el("div", { className: "acts" }, ...tools)));
+  inside(totpBox, totp, eye(totp));
+  inside(passBox, pass, eye(pass), tool("dice", "Generate a password", async () => {
     options.hidden = false;
     if (!options.firstChild) options.append(await recipe((p) => (pass.value = p)));
     else pass.value = (await run("generate"))?.password ?? pass.value;
-  })), options);
-  const [customBox, custom] = customEditor(r.custom ?? []);
+  }));
+  passBox.append(options);
+  const [customBox, custom] = customEditor(r.custom ?? [], type === "login");
   const login = [userBox, passBox, urisBox, totpBox];
-  const kind = fresh && el("div", { className: "acts seg" }, ...["Login", "Secure note"].map((t, n) => button(t, (e) => {
-    r.login = n === 0;
-    login.forEach((x) => (x.hidden = !r.login));
-    e.target.parentNode.childNodes.forEach((b, k) => b.setAttribute("aria-pressed", k === n));
-  })));
-  if (kind) kind.firstChild.setAttribute("aria-pressed", true);
-  login.forEach((x) => (x.hidden = !r.login));
-  const save = el("button", { className: "go" }, "Save");
+  // A card's or identity's own fields; short ones share a line.
+  const own = new Map();
+  const ownBox = el("div", { className: "pairs" }, ...(forms[type] ?? []).map((f) => {
+    const [e, b] = box(f.label, "input", { value: r.special?.find((x) => x[0] === f.key)?.[1] ?? "", type: f.hidden ? "password" : "text", placeholder: { expMonth: "MM", expYear: "YYYY" }[f.key] ?? "" });
+    if (f.hidden) inside(b, e, eye(e));
+    if (!f.half) b.className = "full";
+    own.set(f.key, e);
+    return b;
+  }));
+  const [pem, pemBox] = box("Private key", "textarea", { rows: 5, className: "mono", placeholder: "-----BEGIN OPENSSH PRIVATE KEY-----", style: "font-size:12px" });
+  pemBox.append(el("p", { className: "small", style: "margin:6px 1px 0" }, "Leave this empty and a new Ed25519 key is made when you save."));
+  if (fresh && type === "ssh") own.set("privateKey", pem);
+  const parts = type === "login" ? login : type === "ssh" && fresh ? [pemBox] : [ownBox];
   const cancel = () => (fresh ? list(true) : item(r.id));
-  const form = el("form", { on: { submit: async (e) => {
-    e.preventDefault();
+  const body = form(async () => {
     save.disabled = true;
-    const draft = { note: !r.login, name: name.value, username: user.value, password: r.login ? pass.value : "", totp: totp.value, uris: uris.value.split("\n"), notes: notes.value, folder: folder.value || null, favorite: star.checked, custom: custom() };
+    const [where, id] = folder.value.split(":");
+    const draft = { kind: type, special: [...own].map(([k, e]) => [k, e.value]), shared: where === "shared" ? id : null, name: name.value, username: user.value, password: r.login ? pass.value : "", totp: totp.value, uris: uris.value.split("\n"), notes: notes.value, folder: where === "folder" ? id : null, favorite: star.checked, custom: custom() };
     const done = await run("edit", { item: r.id ?? "", draft });
     save.disabled = false;
     if (done) {
       toast("Saved");
       item(done.saved);
     }
-  } } }, el("div", { className: "acts" }, save, button("Cancel", cancel)), kind, nameBox, ...login, customBox, notesBox,
-  el("div", { className: "acts", style: "margin-top:12px" }, folder, el("label", { className: "check" }, star, "Favorite")));
-  show("edit", form);
+  }, nameBox, ...parts, customBox, notesBox, el("label", { for: "f-folder" }, "Folder"), folder,
+  el("label", { className: "check", style: "margin:14px 2px 4px" }, "Favorite", star));
+  show("edit", body);
+  const title = TYPES.find((t) => t[0] === type)?.[2] ?? "Item";
+  bar(cancel, fresh ? `New ${title === "SSH key" ? title : title.toLowerCase()}` : `Edit ${r.name}`);
+  const save = submitter("Save");
+  foot(button("Cancel", cancel, "wide"), save);
   name.focus();
 }
 
@@ -518,16 +699,16 @@ async function edit(r) {
 async function shares() {
   const r = await run("shares");
   if (!r) return;
-  show("shares", button("Back", () => list(true), "quiet"), el("h1", { style: "margin:4px 0 4px" }, "Shared links"),
-    el("p", {}, "Send text or a file to anyone. They only need the link, not an account."),
-    el("div", { className: "acts" }, button("Share a file", () => send("share_file"), "go"), button("Share text", () => share(null))),
-    !r.shares.length && el("p", {}, "No links yet. To share a login, open it and choose Share."),
-    ...r.shares.map((x) => el("div", { className: "field" }, el("div", {}, el("small", {}, `${x.file ? "File. " : ""}${x.about}`), el("output", {}, x.name)),
-      button("Copy", async () => { await navigator.clipboard.writeText(x.link); toast("Link copied"); }, "quiet"),
+  show("shares", el("p", { style: "margin-left:2px" }, "Send text or a file to anyone. They only need the link, not an account."),
+    !r.shares.length && el("p", { className: "empty", style: "padding-top:90px" }, "No links yet. To share a login, open it and choose the link icon."),
+    group(...r.shares.map((x) => el("div", { className: "field" }, el("div", {}, el("small", {}, `${x.file ? "File. " : ""}${x.about}`), el("output", {}, x.name)),
+      copier(async () => { await navigator.clipboard.writeText(x.link); return true; }, "Copy link"),
       button("Stop", async (e) => {
         e.target.disabled = true;
         if (await run("unshare", { item: x.id })) setTimeout(shares, 700);
-      }, "quiet"))));
+      })))));
+  bar(() => list(true), "Shared links");
+  foot(button("Share text", () => share(null), "wide"), button("Share a file", () => send("share_file"), "go wide"));
 }
 
 function share(item) {
@@ -552,9 +733,7 @@ function share(item) {
   };
   access.addEventListener("change", sync);
   sync();
-  const make = el("button", { className: "go" }, "Create link");
-  const form = el("form", { on: { submit: async (e) => {
-    e.preventDefault();
+  const body = form(async () => {
     make.disabled = true;
     make.textContent = "Creating…";
     const r = await run("share", { item: item?.id ?? "", share: {
@@ -563,17 +742,19 @@ function share(item) {
     make.disabled = false;
     make.textContent = "Create link";
     if (!r?.link) return;
-    show("shared", el("h1", { style: "margin:4px 0 6px" }, "Your link is ready"), el("div", { className: "big mono", style: "font-size:13px" }, r.link),
-      el("p", { style: "margin-top:10px" }, access.value === "password" ? "Send the password another way, such as by phone, not in the same message."
-        : access.value === "emails" ? "They'll get a code by email to confirm it's them." : "Anyone you give it to can open it in a browser."),
-      el("div", { className: "acts" }, button("Copy link", async () => { await navigator.clipboard.writeText(r.link); toast("Link copied"); }, "go"), button("Done", shares)));
-  } } }, el("h1", { style: "margin:4px 0 2px" }, item ? "Share this login" : "Share text"), el("small", {}, "Encrypted on this computer. Only someone with the link can read it."),
+    show("shared", el("div", { className: "big mono", style: "font-size:13px;margin:4px 0 12px" }, r.link),
+      el("p", {}, access.value === "password" ? "Send the password another way, such as by phone, not in the same message."
+        : access.value === "emails" ? "They'll get a code by email to confirm it's them." : "Anyone you give it to can open it in a browser."));
+    bar(shares, "Your link is ready");
+    foot(button("Done", shares, "wide"), button("Copy link", async () => { await navigator.clipboard.writeText(r.link); toast("Link copied"); }, "go wide"));
+  }, el("p", { className: "small", style: "margin:0 0 4px 1px" }, "Encrypted on this computer. Only someone with the link can read it."),
   item ? field("What to share", what) : field("Text", text), field("Name, shown to the person you send it to", name),
   field("Stops working after", hours), field("Can be opened", opens), field("Who can open it", access), passwordBox, emailBox,
-  el("label", { className: "check", style: "margin-top:12px", title: "Bitwarden then shows them a warning that the sender is hidden." }, hide, "Hide my email address from them"),
-  el("div", { className: "acts", style: "margin-top:14px" }, make, button("Cancel", back)));
-  form.querySelectorAll("select").forEach((x) => x.classList.add("wide"));
-  show("share", form);
+  el("label", { className: "check", style: "margin:16px 2px 4px", title: "Bitwarden then shows them a warning that the sender is hidden." }, "Hide my email address from them", hide));
+  show("share", body);
+  bar(back, item ? `Share ${item.name}` : "Share text");
+  const make = submitter("Create link");
+  foot(button("Cancel", back, "wide"), make);
 }
 const show_item = (id) => item(id);
 
@@ -593,18 +774,18 @@ async function recipe(use) {
   };
   const range = (label, key, min, max) => {
     const n = el("span", {}, String(r[key]));
-    return el("label", { className: "check" }, el("input", { type: "range", min, max, value: r[key], on: { input: (e) => { n.textContent = e.target.value; make({ [key]: Number(e.target.value) }); } } }), n, label);
+    return el("label", { className: "slide" }, label, n, el("input", { type: "range", min, max, value: r[key], on: { input: (e) => { n.textContent = e.target.value; make({ [key]: Number(e.target.value) }); } } }));
   };
-  const check = (label, key) => el("label", { className: "check" }, el("input", { type: "checkbox", checked: r[key], on: { change: (e) => make({ [key]: e.target.checked }) } }), label);
+  const check = (label, key) => el("label", { className: "check" }, label, el("input", { type: "checkbox", checked: r[key], on: { change: (e) => make({ [key]: e.target.checked }) } }));
   const draw = () => {
     const random = r.style === "Random";
     const between = el("select", { "aria-label": "Between words", on: { change: (e) => make({ separator: e.target.value }) } },
       ...[["-", "Hyphens"], [" ", "Spaces"], [".", "Dots"], ["_", "Underscores"], ["", "Nothing"]].map(([v, t]) => el("option", { value: v }, t)));
     between.value = r.separator;
     wrap.replaceChildren(
-      el("div", { className: "acts seg" }, ...STYLES.map(([id, t]) => { const b = button(t, () => make({ style: id })); b.setAttribute("aria-pressed", r.style === id); return b; })),
-      el("div", { className: "acts" }, random ? range("characters", "length", 8, 64) : r.style === "Words" ? range("words", "words", 3, 10) : range("words", "parts", 2, 6)),
-      el("div", { className: "acts" }, ...(random ? [check("Symbols", "symbols")] : [check("Capitals", "capitals"), check("Number", "number"), between])));
+      el("div", { className: "seg" }, ...STYLES.map(([id, t]) => { const b = button(t, () => make({ style: id })); b.setAttribute("aria-pressed", r.style === id); return b; })),
+      group(random ? range("Characters", "length", 8, 64) : r.style === "Words" ? range("Words", "words", 3, 10) : range("Words", "parts", 2, 6),
+        ...(random ? [check("Symbols", "symbols")] : [check("Capitals", "capitals"), check("Number", "number"), el("label", { className: "check" }, "Between words", between)])));
   };
   wrap.again = () => make();
   await make();
@@ -612,15 +793,20 @@ async function recipe(use) {
 }
 async function generator() {
   const out = el("div", { className: "big mono" });
-  const note = el("span", { className: "small" });
+  const note = el("p", { className: "small", style: "margin:0 2px" });
+  const meter = el("div", { className: "meter", "aria-hidden": "true" }, ...[1, 2, 3, 4].map(() => el("i")));
   const opts = await recipe((p, bits) => {
     out.replaceChildren(...colored(p));
-    note.textContent = `${bits >= 75 ? "Very strong" : bits >= 55 ? "Strong" : bits >= 40 ? "Fair" : "Weak"}, about ${bits} bits`;
+    const level = bits >= 75 ? 4 : bits >= 55 ? 3 : bits >= 40 ? 2 : 1;
+    note.textContent = `${["Weak", "Fair", "Strong", "Very strong"][level - 1]}, about ${bits} bits`;
+    meter.style.setProperty("--tone", `var(--${["alert", "spark", "good", "good"][level - 1]})`);
+    [...meter.children].forEach((x, n) => x.classList.toggle("on", n < level));
   });
-  show("generator", button("Back", () => list(true), "quiet"), el("h1", { style: "margin:4px 0 10px" }, "Password generator"), out, el("p", { style: "margin:6px 0 0" }, note), opts,
-    el("div", { className: "acts", style: "margin-top:14px" }, button("Copy", async () => {
-      if (await run("copy_generated")) toast("Copied");
-    }, "go"), button("Another", () => opts.again())));
+  show("generator", out, meter, note, opts);
+  bar(() => list(true), "Password generator");
+  foot(button("Another", () => opts.again(), "wide"), button("Copy", async () => {
+    if (await run("copy_generated")) toast("Copied");
+  }, "go wide"));
 }
 
 // ---- controls ----
@@ -631,25 +817,45 @@ $("shelf").addEventListener("change", (e) => {
   $("query").value = "";
   list();
 });
-$("new").addEventListener("click", () => edit());
-$("gen").addEventListener("click", generator);
-$("more").addEventListener("click", () => {
-  const open = $("menu").hidden;
-  $("menu").hidden = !open;
-  $("more").setAttribute("aria-expanded", open);
-  if (!open) return;
-  const close = (f) => async () => { $("menu").hidden = true; await f(); };
+$("new").append(icon("plus"));
+$("new").addEventListener("click", () => ($("menu").hidden ? addMenu() : toMenu(null)));
+document.querySelector(".find").prepend(icon("search"));
+
+// One menu at a time, next to the button it belongs to; null closes it.
+function toMenu(owner, ...kids) {
+  for (const id of ["new", "more"]) $(id).setAttribute("aria-expanded", $(id) === owner);
+  $("menu").hidden = !owner;
+  $("menu").classList.toggle("top", owner === $("new"));
+  $("menu").replaceChildren(...kids.filter(Boolean));
+}
+const dock = (id, name, text, click) => {
+  const b = el("button", { type: "button", id, on: { click } }, icon(name), text);
+  $("dock").append(b);
+};
+dock("vault", "key", "Vault", () => list(true));
+dock("gen", "dice", "Generator", generator);
+dock("links", "link", "Links", shares);
+dock("lock", "lock", "Lock", async () => { await send("lock"); refresh(); });
+dock("more", "more", "More", () => {
+  if (!$("menu").hidden) return toMenu(null);
+  const entry = (name, text, act) => el("button", { type: "button", on: { click: async () => { toMenu(null); await act(); } } }, icon(name), text);
   const auto = el("input", { type: "checkbox", checked: status.auto, on: { change: (e) => send("auto", { on: e.target.checked }) } });
-  $("menu").replaceChildren(
+  toMenu($("more"),
     el("label", { className: "check" }, auto, "Fill in logins automatically"),
-    ...(status.never ? [button("Offer to save logins here again", close(async () => { await send("allow_saving"); toast("Turned back on for this site"); }))] : []),
-    button("Shared links", close(shares)),
-    button("Sync now", close(async () => (await run("sync")) && toast("Syncing"))),
-    button("Open the app", close(() => send("show"))),
-    button("Lock", close(async () => { await send("lock"); refresh(); })));
+    ...(status.never ? [entry("save", "Offer to save logins here again", async () => { await send("allow_saving"); toast("Turned back on for this site"); })] : []),
+    el("hr"),
+    entry("sync", "Sync now", async () => (await run("sync")) && toast("Syncing")),
+    entry("open", "Open the app", () => send("show")));
 });
+document.addEventListener("click", (e) => {
+  if (!$("menu").hidden && !$("menu").contains(e.target) && !$("more").contains(e.target) && !$("new").contains(e.target)) toMenu(null);
+}, true);
 
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("menu").hidden) {
+    e.preventDefault();
+    return toMenu(null);
+  }
   if (e.key === "Escape" && view !== "list" && status.state === "ready") {
     e.preventDefault();
     return list(true);

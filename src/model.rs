@@ -14,8 +14,9 @@ pub struct Keys {
     pub orgs: HashMap<String, SymKey>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Kind {
+    #[default]
     Login,
     Note,
     Card,
@@ -69,6 +70,63 @@ pub struct Item {
     key: Option<SymKey>,
 }
 
+impl Kind {
+    /// The fields of its own that this kind has, in the order of the form.
+    pub fn form(self) -> &'static [Entry] {
+        match self {
+            Kind::Card => CARD,
+            Kind::Identity => IDENTITY,
+            _ => &[],
+        }
+    }
+}
+
+/// A field of a card or an identity.
+pub struct Entry {
+    /// Its name in the stored item.
+    pub key: &'static str,
+    pub label: &'static str,
+    pub hidden: bool,
+    /// Short enough to share a line with the next one.
+    pub half: bool,
+}
+const fn entry(key: &'static str, label: &'static str, hidden: bool, half: bool) -> Entry {
+    Entry { key, label, hidden, half }
+}
+const CARD: &[Entry] = &[
+    entry("cardholderName", "Cardholder", false, false), entry("number", "Number", true, false),
+    entry("expMonth", "Expiry month", false, true), entry("expYear", "Expiry year", false, true),
+    entry("code", "Security code", true, false),
+];
+const IDENTITY: &[Entry] = &[
+    entry("title", "Title", false, true), entry("firstName", "First name", false, true),
+    entry("middleName", "Middle name", false, true), entry("lastName", "Last name", false, true),
+    entry("username", "Username", false, true), entry("company", "Company", false, true),
+    entry("email", "Email", false, false), entry("phone", "Phone", false, false),
+    entry("address1", "Address", false, false), entry("address2", "Address 2", false, false),
+    entry("address3", "Address 3", false, false), entry("city", "City", false, true),
+    entry("state", "State or province", false, true), entry("postalCode", "Postal code", false, true),
+    entry("country", "Country", false, true), entry("ssn", "Social security number", true, false),
+    entry("passportNumber", "Passport number", true, false), entry("licenseNumber", "Licence number", true, false),
+];
+
+/// The card's brand as Bitwarden names it, from how its number starts.
+fn brand(number: &str) -> Option<&'static str> {
+    let digits: String = number.chars().filter(char::is_ascii_digit).collect();
+    let start = |n: usize| digits.get(..n).and_then(|d| d.parse::<u32>().ok()).unwrap_or(0);
+    Some(match (start(2), start(4)) {
+        (40..=49, _) => "Visa",
+        (51..=55, _) | (_, 2221..=2720) => "Mastercard",
+        (34 | 37, _) => "Amex",
+        (65, _) | (_, 6011 | 6440..=6499) => "Discover",
+        (30 | 36 | 38, _) => "Diners Club",
+        (35, _) => "JCB",
+        (62, _) => "UnionPay",
+        (50 | 56..=58, _) => "Maestro",
+        _ => return None,
+    })
+}
+
 /// One row in the detail pane.
 #[derive(Clone)]
 pub struct Field {
@@ -103,7 +161,8 @@ pub struct Custom {
 #[derive(Clone, Default)]
 pub struct Draft {
     pub id: Option<String>,
-    pub note: bool,
+    /// Only used for a new item; an existing one keeps its kind.
+    pub kind: Kind,
     pub name: String,
     pub username: String,
     pub password: Secret,
@@ -111,7 +170,11 @@ pub struct Draft {
     pub uris: Vec<String>,
     pub notes: Secret,
     pub folder: Option<String>,
+    /// (organization, shared folder) to put a new item in, instead of the user's own vault.
+    pub shared: Option<(String, String)>,
     pub favorite: bool,
+    /// The fields of a card, identity or new SSH key, by their stored name.
+    pub special: Vec<(String, Secret)>,
     /// Custom text fields; None leaves the stored ones alone.
     pub custom: Option<Vec<Custom>>,
 }
@@ -254,26 +317,14 @@ impl Item {
             Kind::Login => {}
             Kind::Card => {
                 let c = get(raw, "card");
-                add(c, "cardholderName", "Cardholder", false);
-                add(c, "number", "Number", true);
-                add(c, "expMonth", "Expiry month", false);
-                add(c, "expYear", "Expiry year", false);
-                add(c, "code", "Security code", true);
+                for e in CARD {
+                    add(c, e.key, e.label, e.hidden);
+                }
             }
             Kind::Identity => {
                 let i = get(raw, "identity");
-                for (f, l, h) in [
-                    ("title", "Title", false), ("firstName", "First name", false),
-                    ("middleName", "Middle name", false), ("lastName", "Last name", false),
-                    ("username", "Username", false), ("company", "Company", false),
-                    ("email", "Email", false), ("phone", "Phone", false),
-                    ("address1", "Address", false), ("address2", "Address 2", false),
-                    ("address3", "Address 3", false), ("city", "City", false),
-                    ("state", "State or province", false), ("postalCode", "Postal code", false),
-                    ("country", "Country", false), ("ssn", "Social security number", true),
-                    ("passportNumber", "Passport number", true), ("licenseNumber", "Licence number", true),
-                ] {
-                    add(i, f, l, h);
+                for e in IDENTITY {
+                    add(i, e.key, e.label, e.hidden);
                 }
             }
             Kind::Ssh => {
@@ -332,7 +383,9 @@ impl Item {
         let d = self.open();
         Draft {
             id: Some(self.id.clone()),
-            note: self.kind != Kind::Login,
+            kind: self.kind,
+            shared: None,
+            special: self.special(),
             name: self.name.clone(),
             username: d.username.to_string(),
             password: d.password,
@@ -343,6 +396,13 @@ impl Item {
             favorite: self.favorite,
             custom: Some(self.custom()),
         }
+    }
+
+    /// The card's or identity's own fields, for editing. Empty ones are included.
+    pub fn special(&self) -> Vec<(String, Secret)> {
+        let Some(k) = &self.key else { return vec![] };
+        let from = get(&self.raw, if self.kind == Kind::Card { "card" } else { "identity" });
+        self.kind.form().iter().map(|e| (e.key.to_owned(), dec(k, from, e.key))).collect()
     }
 
     /// The text and hidden custom fields. Checkboxes and linked fields aren't edited here.
@@ -436,6 +496,8 @@ pub struct Folder {
     /// Levels below an existing parent, and the part of the name to show.
     pub depth: usize,
     pub label: String,
+    /// Whether the user may put items in it.
+    pub writable: bool,
 }
 
 /// Sort folders and nest `A/B` under `A` where `A` exists, as Bitwarden does.
@@ -470,8 +532,12 @@ pub fn now_iso() -> String {
 pub fn to_request(draft: &Draft, original: Option<&Item>, keys: &Keys, user_id: &str) -> Option<Value> {
     let key = match original {
         Some(o) => o.key.as_ref()?,
-        None => &keys.user,
+        None => match &draft.shared {
+            Some((org, _)) => keys.orgs.get(org)?,
+            None => &keys.user,
+        },
     };
+    let kind = original.map_or(draft.kind, |o| o.kind);
     let enc = |s: &str| if s.is_empty() { Value::Null } else { Value::String(key.encrypt(s.as_bytes())) };
     let mut req = json!({
         "encryptedFor": user_id,
@@ -492,11 +558,38 @@ pub fn to_request(draft: &Draft, original: Option<&Item>, keys: &Keys, user_id: 
         }
         req["lastKnownRevisionDate"] = get(raw, "revisionDate").clone();
     } else {
-        req["type"] = json!(if draft.note { 2 } else { 1 });
+        req["type"] = json!(match kind { Kind::Login => 1, Kind::Note => 2, Kind::Card => 3, Kind::Identity => 4, Kind::Ssh => 5, Kind::Other => return None });
         req["reprompt"] = json!(0);
-        if draft.note {
+        if kind == Kind::Note {
             req["secureNote"] = json!({ "type": 0 });
         }
+        if let Some((org, _)) = &draft.shared {
+            req["organizationId"] = json!(org);
+        }
+    }
+    let own = match kind { Kind::Card => "card", Kind::Identity => "identity", Kind::Ssh if original.is_none() => "sshKey", _ => "" };
+    if !own.is_empty() && !draft.special.is_empty() {
+        let mut to = Some(get(raw, own)).filter(|o| o.is_object()).cloned().unwrap_or_else(|| json!({}));
+        for (name, value) in &draft.special {
+            let value = value.trim();
+            // Bitwarden stores months as 1 to 12 and years in full.
+            let value = match name.as_str() {
+                "expMonth" => value.trim_start_matches('0').to_owned(),
+                "expYear" if value.len() == 2 => format!("20{value}"),
+                _ => value.to_owned(),
+            };
+            let value = Zeroizing::new(value);
+            if original.is_some() && *dec(key, get(raw, own), name) == *value {
+                continue;
+            }
+            if let Some(b) = brand(&value).filter(|_| name == "number") {
+                map_remove(&mut to, "brand");
+                to["brand"] = enc(b);
+            }
+            map_remove(&mut to, name);
+            to[name.as_str()] = enc(&value);
+        }
+        req[own] = to;
     }
     if let Some(custom) = &draft.custom {
         let old = list(raw, "fields");
@@ -515,8 +608,7 @@ pub fn to_request(draft: &Draft, original: Option<&Item>, keys: &Keys, user_id: 
             req["fields"] = Value::Array(fields);
         }
     }
-    let is_login = original.map_or(!draft.note, |o| o.kind == Kind::Login);
-    if is_login {
+    if kind == Kind::Login {
         let old = get(raw, "login");
         let mut login = if old.is_object() { old.clone() } else { json!({}) };
         let map = login.as_object_mut()?;
@@ -636,8 +728,35 @@ mod tests {
     }
 
     #[test]
+    fn makes_and_edits_cards_and_identities() {
+        let keys = Keys { user: SymKey::generate(), orgs: [("o".to_string(), SymKey::generate())].into() };
+        let set = |v: &[(&str, &str)]| v.iter().map(|(k, v)| (k.to_string(), Zeroizing::new(v.to_string()))).collect::<Vec<_>>();
+        let d = Draft { kind: Kind::Card, name: "Visa".into(), special: set(&[("number", "4111 1111 1111 1234"), ("expMonth", "09"), ("expYear", "29"), ("code", "")]), ..Default::default() };
+        let mut req = to_request(&d, None, &keys, "u").unwrap();
+        let get = |r: &Value, f: &str| dec(&keys.user, &r["card"], f).to_string();
+        assert_eq!((req["type"].as_i64(), get(&req, "brand"), get(&req, "expMonth"), get(&req, "expYear")), (Some(3), "Visa".into(), "9".into(), "2029".into()));
+        assert!(req["card"]["code"].is_null() && req.get("login").is_none());
+        // An edit leaves alone what didn't change, and what isn't in the form.
+        req["id"] = json!("a");
+        req["card"]["later"] = json!("kept");
+        let item = Item::from_raw(req.clone(), &keys).unwrap();
+        assert_eq!(item.subtitle, "Visa ••1234");
+        let mut d = item.draft();
+        d.special.iter_mut().find(|f| f.0 == "code").unwrap().1 = Zeroizing::new("321".into());
+        let again = to_request(&d, Some(&item), &keys, "u").unwrap();
+        assert_eq!((&again["card"]["number"], &again["card"]["later"], get(&again, "code")), (&req["card"]["number"], &json!("kept"), "321".into()));
+
+        // In an organization's folder it is encrypted for the organization.
+        let d = Draft { kind: Kind::Identity, name: "Sam".into(), special: set(&[("firstName", "Sam")]), shared: Some(("o".into(), "c".into())), ..Default::default() };
+        let req = to_request(&d, None, &keys, "u").unwrap();
+        assert_eq!((req["type"].as_i64(), req["organizationId"].as_str()), (Some(4), Some("o")));
+        assert_eq!(*dec(&keys.orgs["o"], &req["identity"], "firstName"), "Sam");
+        assert_eq!([brand("5555 1"), brand("2221 0"), brand("3782"), brand("9"), brand("")], [Some("Mastercard"), Some("Mastercard"), Some("Amex"), None, None]);
+    }
+
+    #[test]
     fn folders_nest_under_existing_parents() {
-        let f = |name: &str, org: Option<&str>| Folder { id: name.into(), name: name.into(), org: org.map(|o| (o.into(), o.into())), depth: 0, label: String::new() };
+        let f = |name: &str, org: Option<&str>| Folder { id: name.into(), name: name.into(), org: org.map(|o| (o.into(), o.into())), depth: 0, label: String::new(), writable: true };
         let got = arrange(vec![f("Work/Servers/DB", None), f("Work", None), f("Home/Bills", None), f("work extras", None), f("Work/Servers", None), f("Work/X", Some("Acme"))]);
         let shape: Vec<_> = got.iter().map(|f| (f.depth, f.label.as_str())).collect();
         assert_eq!(shape, [(0, "Home/Bills"), (0, "Work"), (1, "Servers"), (2, "DB"), (0, "work extras"), (0, "Work/X")]);

@@ -43,6 +43,8 @@ pub struct Request {
     /// The user confirmed filling a login on a site it isn't saved for.
     pub anyway: bool,
     pub draft: Option<Edit>,
+    /// A new folder's name.
+    pub name: String,
     pub passkey: Option<crate::passkey::Wish>,
     pub recipe: Option<Recipe>,
     pub share: Option<ShareAsk>,
@@ -81,7 +83,12 @@ pub struct ShareAsk {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct Edit {
-    pub note: bool,
+    /// login, note, card, identity or ssh; only for a new item.
+    pub kind: String,
+    /// Fields of a card, identity or new SSH key.
+    pub special: Vec<(String, Zeroizing<String>)>,
+    /// The organization's folder to put a new item in.
+    pub shared: Option<String>,
     pub name: String,
     pub username: String,
     pub password: Zeroizing<String>,

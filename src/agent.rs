@@ -4,7 +4,9 @@
 use crate::model::{Detail, Item};
 use rsa::pkcs1v15;
 use sha2::{Sha256, Sha512};
-use ssh_key::{private::KeypairData, HashAlg, PrivateKey};
+use rand::RngCore;
+use ssh_key::{private::{Ed25519Keypair, KeypairData}, HashAlg, LineEnding, PrivateKey};
+use zeroize::Zeroizing;
 use signature::{SignatureEncoding, Signer};
 use std::path::PathBuf;
 use tokio::{io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt}, sync::{mpsc, oneshot}};
@@ -121,6 +123,29 @@ fn private(d: &Detail) -> Option<PrivateKey> {
     PrivateKey::from_openssh(pem.value.trim()).ok().filter(|k| !k.is_encrypted())
 }
 
+/// The stored fields of an SSH key: from the private key given, or for a new
+/// Ed25519 key when it is empty.
+pub fn fields(pem: &str, comment: &str) -> Result<Vec<(String, Zeroizing<String>)>, String> {
+    let odd = |_| "That key couldn't be used.".to_string();
+    let key = if pem.trim().is_empty() {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut *seed);
+        PrivateKey::new(KeypairData::Ed25519(Ed25519Keypair::from_seed(&seed)), comment.trim()).map_err(odd)?
+    } else {
+        let key = PrivateKey::from_openssh(pem.trim())
+            .map_err(|_| "That isn't an OpenSSH private key. It starts with \"-----BEGIN OPENSSH PRIVATE KEY-----\".".to_string())?;
+        if key.is_encrypted() {
+            return Err("That key has a passphrase. Remove it with ssh-keygen -p first; the vault encrypts the key itself.".into());
+        }
+        key
+    };
+    Ok(vec![
+        ("privateKey".into(), key.to_openssh(LineEnding::LF).map_err(odd)?),
+        ("publicKey".into(), Zeroizing::new(key.public_key().to_openssh().map_err(odd)?)),
+        ("keyFingerprint".into(), Zeroizing::new(key.fingerprint(HashAlg::Sha256).to_string())),
+    ])
+}
+
 /// The public half in wire format, and its fingerprint.
 pub fn public(i: &Item) -> Option<(Vec<u8>, String)> {
     let k = private(&i.open())?;
@@ -148,4 +173,20 @@ pub fn sign(i: &Item, data: &[u8], flags: u32) -> Option<Vec<u8>> {
     }
     let sig: ssh_key::Signature = k.try_sign(data).ok()?;
     Vec::<u8>::try_from(sig).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_and_pasted_keys() {
+        let made = fields("", "Deploy").unwrap();
+        assert!(made[0].1.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") && made[1].1.starts_with("ssh-ed25519 ") && made[1].1.ends_with(" Deploy") && made[2].1.starts_with("SHA256:"));
+        assert_ne!(*made[0].1, *fields("", "Deploy").unwrap()[0].1);
+        // Windows line ends and stray space from pasting are fine.
+        let again = fields(&format!("  {}\r\n", made[0].1.replace('\n', "\r\n")), "ignored").unwrap();
+        assert_eq!((&*again[1].1, &*again[2].1), (&*made[1].1, &*made[2].1));
+        assert!(fields("ssh-ed25519 AAAA", "").is_err());
+    }
 }
