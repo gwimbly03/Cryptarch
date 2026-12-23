@@ -3,8 +3,10 @@ name: Rust
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md"]
   pull_request:
     branches: [main]
+    paths-ignore: ["**.md"]
   workflow_dispatch:
 
 permissions:
@@ -21,6 +23,8 @@ env:
 jobs:
   test:
     strategy:
+      # Let the other system finish, so its cache is saved for the next run.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -29,12 +33,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: tests
+          cache-on-failure: true
       - run: cargo test --locked
         env:
           CARGO_PROFILE_TEST_DEBUG: "0"
 
-  package:
+  version:
     if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      released: ${{ steps.version.outputs.released }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 tools/version.py)
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" >/dev/null; then released=true; else released=false; fi
+          echo "released=$released" >> "$GITHUB_OUTPUT"
+
+  # The slow part: only for a version without a release, or when started by hand.
+  package:
+    needs: version
+    if: needs.version.outputs.released == 'false' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -45,27 +69,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     # AlmaLinux 8, so the download runs on any distribution with glibc 2.28 or newer.
     container: ${{ matrix.image }}
-    outputs:
-      tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           # Perl builds the bundled OpenSSL; zstd is for the build cache.
           dnf install -y perl perl-IPC-Cmd perl-Time-Piece zstd
-          # The system Python is too old for tools/version.py.
+          # A current Python for packing the browser extensions.
           echo /opt/python/cp312-cp312/bin >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
         if: runner.os == 'Linux'
       - uses: actions/checkout@v7
-      - id: version
-        shell: bash
-        run: |
-          version=$(python tools/version.py)
-          echo "tag=v$version" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
+          cache-on-failure: true
       - name: Build Linux executable
         if: runner.os == 'Linux'
         run: |
@@ -73,7 +91,7 @@ jobs:
           ldd target/release/cryptarch > dependencies.txt
           cat dependencies.txt
           if grep -q "not found" dependencies.txt; then exit 1; fi
-      - name: Package Linux and Firefox
+      - name: Package Linux and browser extensions
         if: runner.os == 'Linux'
         run: |
           mkdir -p dist bundle/cryptarch
@@ -81,6 +99,7 @@ jobs:
           cp -r extension bundle/cryptarch/
           tar -C bundle -czf dist/cryptarch-linux-x86_64.tar.gz cryptarch
           python tools/firefox.py dist/cryptarch-firefox-unsigned.xpi
+          python -m zipfile -c dist/cryptarch-chrome.zip extension
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: bash
@@ -96,7 +115,7 @@ jobs:
           compression-level: 0
 
   release:
-    needs: [test, package]
+    needs: [test, version, package]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -110,7 +129,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.package.outputs.tag }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           if gh release view "$TAG" >/dev/null; then
             echo "$TAG already has a release."
@@ -121,4 +140,5 @@ jobs:
             exit 1
           fi
           gh release create "$TAG" --target "$GITHUB_SHA" --title "Cryptarch $TAG" --generate-notes \
-            dist/Cryptarch.exe dist/cryptarch-linux-x86_64.tar.gz dist/cryptarch-firefox-unsigned.xpi
+            dist/Cryptarch.exe dist/cryptarch-linux-x86_64.tar.gz \
+            dist/cryptarch-chrome.zip dist/cryptarch-firefox-unsigned.xpi
