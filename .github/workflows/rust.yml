@@ -25,7 +25,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
           key: tests
@@ -36,13 +36,26 @@ jobs:
   package:
     if: github.ref == 'refs/heads/main'
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            image: debian:bullseye-slim
     runs-on: ${{ matrix.os }}
+    # Build natively against the oldest supported glibc (2.31).
+    container: ${{ matrix.image }}
     outputs:
       tag: ${{ steps.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git perl pkg-config python3 python-is-python3 zstd
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os == 'Linux'
+      - uses: actions/checkout@v7
       - id: version
         shell: bash
         run: |
@@ -51,18 +64,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
-      - name: Install Linux cross-build tools
+      - name: Build Linux executable
         if: runner.os == 'Linux'
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-zigbuild
+        run: |
+          cargo build --locked --release --bin cryptarch --features vendored-openssl
+          ldd target/release/cryptarch > dependencies.txt
+          cat dependencies.txt
+          if grep -q "not found" dependencies.txt; then exit 1; fi
       - name: Package Linux and Firefox
         if: runner.os == 'Linux'
         run: |
-          python -m pip install ziglang==0.14.1
-          cargo zigbuild --locked --release --bin cryptarch --features vendored-openssl --target x86_64-unknown-linux-gnu.2.31
           mkdir -p dist bundle/cryptarch
-          cp target/x86_64-unknown-linux-gnu/release/cryptarch linux/install.sh linux/cryptarch.desktop assets/cryptarch.png bundle/cryptarch/
+          cp target/release/cryptarch linux/install.sh linux/cryptarch.desktop assets/cryptarch.png bundle/cryptarch/
           cp -r extension bundle/cryptarch/
           tar -C bundle -czf dist/cryptarch-linux-x86_64.tar.gz cryptarch
           python tools/firefox.py dist/cryptarch-firefox-unsigned.xpi
@@ -73,7 +86,7 @@ jobs:
           cargo build --locked --release --bin cryptarch
           mkdir dist
           cp target/release/cryptarch.exe dist/Cryptarch.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cryptarch-${{ runner.os }}
           path: dist/*
@@ -86,7 +99,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: cryptarch-*
           merge-multiple: true
