@@ -1,6 +1,6 @@
 mod support;
 
-use cryptarch::{api::Factor, engine::{self, Cmd, Evt, Handle, Link}, model::{Draft, Item}, store::Store};
+use cryptarch::{api::Factor, engine::{self, Cmd, Evt, Handle, Link, Who}, model::{Draft, Item}, store::{account_id, Settings, Store}};
 use std::{path::PathBuf, time::{Duration, Instant}};
 use support::{Mock, EMAIL, PASSWORD};
 use zeroize::Zeroizing;
@@ -16,6 +16,10 @@ fn wait<T>(h: &Handle, what: &str, f: impl Fn(Evt) -> Option<T>) -> T {
             return t;
         }
     }
+}
+/// Where the mock server's account is kept.
+fn home(d: &std::path::Path, m: &Mock) -> PathBuf {
+    Store::at(d.into()).home(&account_id(&m.url(), EMAIL))
 }
 fn secret(s: &str) -> Zeroizing<String> {
     Zeroizing::new(s.into())
@@ -114,7 +118,8 @@ async fn unlocks_from_cache_and_disk_holds_no_plaintext() {
     h.send(Cmd::Lock);
     wait(&h, "lock", |e| matches!(e, Evt::Locked).then_some(()));
     // The folder also holds the browser link's socket, which isn't a file.
-    let files: Vec<_> = std::fs::read_dir(&d).unwrap().map(|f| f.unwrap().path()).filter(|p| p.is_file()).collect();
+    let within = |d: &std::path::Path| std::fs::read_dir(d).unwrap().map(|f| f.unwrap().path()).filter(|p| p.is_file()).collect::<Vec<_>>();
+    let files = [within(&d), within(&home(&d, &m))].concat();
     assert!(files.len() >= 3);
     for f in files {
         let s = std::fs::read_to_string(f).unwrap();
@@ -463,7 +468,7 @@ async fn website_icons_are_fetched_once_and_kept_encrypted() {
     assert_eq!(ask(&h, "registrar.example").as_deref(), Some(&*png));
     assert!(ask(&h, "nothing.example").is_none());
     assert_eq!(*m.icons.lock().unwrap(), asked);
-    let files: Vec<_> = std::fs::read_dir(d.join("icons")).unwrap().flatten().collect();
+    let files: Vec<_> = std::fs::read_dir(home(&d, &m).join("icons")).unwrap().flatten().collect();
     assert_eq!(files.len(), 2);
     assert!(files.iter().all(|f| !f.file_name().to_string_lossy().contains("example")));
 
@@ -473,7 +478,7 @@ async fn website_icons_are_fetched_once_and_kept_encrypted() {
     h.send(Cmd::SignOut);
     wait(&h, "signed out", |e| matches!(e, Evt::SignedOut(_)).then_some(()));
     assert_eq!(*m.icons.lock().unwrap(), asked);
-    assert!(!d.join("icons").exists());
+    assert!(!home(&d, &m).exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -587,4 +592,119 @@ async fn passkeys_need_a_yes_and_stay_in_the_app() {
     assert_eq!((auth[32] & 0x04, &auth[33..37]), (0x04, &[0, 0, 0, 42][..]), "verified, counted up");
     let now = m.ciphers.lock().unwrap()[&id].clone();
     assert_eq!(*m.user.decrypt_str(now["login"]["fido2Credentials"][0]["counter"].as_str().unwrap()).unwrap(), "42");
+}
+
+fn accounts(h: &Handle, what: &str) -> (Vec<Who>, Option<String>) {
+    wait(h, what, |e| if let Evt::Accounts { all, at } = e { Some((all, at)) } else { None })
+}
+fn locked(h: &Handle) {
+    wait(h, "locked", |e| matches!(e, Evt::Locked).then_some(()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accounts_are_kept_apart_and_switch_without_a_password() {
+    // The same address on two servers, each with its own keys.
+    let (a, b) = (Mock::start(0, None, true).await, Mock::start(0, None, true).await);
+    let mine = a.put(a.login("Allotment", "sam", "marrow-41", "https://a.example"), None);
+    b.put(b.login("Boathouse", "sam", "anchor-52", "https://b.example"), None);
+    let (ia, ib) = (account_id(&a.url(), EMAIL), account_id(&b.url(), EMAIL));
+    let d = dir();
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    let only = |items: Vec<Item>, name: &str, pw: &str| {
+        assert_eq!(items.iter().map(|i| (i.name.clone(), i.open().password.to_string())).collect::<Vec<_>>(), [(name.to_string(), pw.to_string())]);
+    };
+    sign_in(&h, &a, PASSWORD);
+    only(settle(&h), "Allotment", "marrow-41");
+
+    // Changing your mind about adding one leads back to an open vault.
+    h.send(Cmd::AddAccount);
+    wait(&h, "add", |e| matches!(e, Evt::AddAccount).then_some(()));
+    h.send(Cmd::Switch(ia.clone()));
+    only(settle(&h), "Allotment", "marrow-41");
+
+    h.send(Cmd::AddAccount);
+    sign_in(&h, &b, PASSWORD);
+    only(settle(&h), "Boathouse", "anchor-52");
+
+    // A change made while its account was away is there on return, and neither
+    // vault sees the other's updates.
+    let mut changed = a.login("Allotment", "sam", "marrow-42", "https://a.example");
+    changed["id"] = mine["id"].clone();
+    a.put(changed, None);
+    h.send(Cmd::Switch(ia.clone()));
+    let (all, at) = accounts(&h, "switch");
+    assert_eq!((at, all.len(), all.iter().all(|w| w.unlocked)), (Some(ia.clone()), 2, true));
+    only(settle(&h), "Allotment", "marrow-42");
+    b.put(b.login("Cabin", "sam", "x", "https://c.example"), None);
+    let end = Instant::now() + Duration::from_secs(2);
+    while let Ok(e) = h.rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        assert!(!matches!(e, Evt::Upsert { .. }), "the other account's change arrived here");
+    }
+    // What is saved goes to the account on screen.
+    h.send(Cmd::Save(Draft { name: "Shed".into(), ..Default::default() }));
+    wait(&h, "saved", |e| matches!(e, Evt::Saved(_)).then_some(()));
+    assert_eq!((a.ciphers.lock().unwrap().len(), b.ciphers.lock().unwrap().len()), (2, 2));
+
+    // Locking covers the one in the background too.
+    h.send(Cmd::Lock);
+    assert!(accounts(&h, "lock").0.iter().all(|w| !w.unlocked));
+    locked(&h);
+    h.send(Cmd::Switch(ib.clone()));
+    locked(&h);
+    drop(h);
+
+    // The next start is on the account used last, with its own copy of the vault.
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    assert_eq!(accounts(&h, "start").1, Some(ib.clone()));
+    h.send(Cmd::Unlock(secret(PASSWORD)));
+    only(vault(&h), "Boathouse", "anchor-52");
+
+    // Signing out of one leaves the other.
+    h.send(Cmd::SignOut);
+    wait(&h, "signed out", |e| matches!(e, Evt::SignedOut(_)).then_some(()));
+    assert_eq!(accounts(&h, "next").1, Some(ia.clone()));
+    locked(&h);
+    assert!(!Store::at(d.clone()).home(&ib).exists() && Store::at(d).home(&ia).exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_locks_a_background_account_while_signing_in() {
+    let m = Mock::start(0, None, true).await;
+    let store = Store::at(dir());
+    store.save_settings(&Settings { lock_minutes: 1, ..store.settings() }).unwrap();
+    let h = engine::start(store, |_| {});
+    sign_in(&h, &m, PASSWORD);
+    settle(&h);
+    h.send(Cmd::AddAccount);
+    assert!(accounts(&h, "add").0[0].unlocked);
+    h.activity.store(0, std::sync::atomic::Ordering::Relaxed);
+    assert!(!accounts(&h, "idle").0[0].unlocked);
+    // The sign-in screen stays.
+    assert!(!h.rx.try_iter().any(|e| matches!(e, Evt::Locked)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_single_account_from_before_is_moved() {
+    let m = Mock::start(0, None, true).await;
+    m.put(m.login("Greenhouse", "sam", "tomato-9", "https://g.example"), None);
+    let d = dir();
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    settle(&h);
+    h.send(Cmd::Lock);
+    locked(&h);
+    drop(h);
+    // Lay it out the way 0.9.0 did.
+    let at = home(&d, &m);
+    let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(at.join("account.json")).unwrap()).unwrap();
+    old.as_object_mut().unwrap().retain(|k, _| k != "server" && k != "email");
+    std::fs::write(d.join("account.json"), old.to_string()).unwrap();
+    std::fs::rename(at.join("vault.json"), d.join("vault.json")).unwrap();
+    std::fs::remove_dir_all(d.join("accounts")).unwrap();
+
+    let h = engine::start(Store::at(d.clone()), |_| {});
+    locked(&h);
+    h.send(Cmd::Unlock(secret(PASSWORD)));
+    assert_eq!(vault(&h)[0].open().password.as_str(), "tomato-9");
+    assert!(at.join("vault.json").exists() && !d.join("account.json").exists() && !d.join("vault.json").exists());
 }

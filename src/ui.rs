@@ -4,7 +4,7 @@ use crate::{
     api::Factor,
     agent,
     clip::Clipboard,
-    engine::{self, Question, Cmd, Evt, Handle, Link},
+    engine::{self, Question, Cmd, Evt, Handle, Link, Who},
     health::Health,
     model::{Custom, Detail, Draft, Folder, Item, Kind},
     send::{self, Access, NewShare, Share},
@@ -343,6 +343,9 @@ pub struct App {
     h: Handle,
     clip: Clipboard,
     settings: Settings,
+    /// Accounts on this computer, and the one on screen.
+    accounts: Vec<Who>,
+    at: Option<String>,
     screen: Screen,
     busy: bool,
     password: Zeroizing<String>,
@@ -411,6 +414,8 @@ impl App {
             h: engine::start(store, move |_| news.send(Signal::News)),
             clip: Clipboard::new(),
             settings,
+            accounts: vec![],
+            at: None,
             screen: Screen::Starting,
             busy: false,
             password: Default::default(),
@@ -576,6 +581,22 @@ impl App {
                     if let Some(w) = why {
                         self.say(w);
                     }
+                }
+                Evt::Accounts { all, at } => {
+                    if let Some(w) = all.iter().find(|w| at.as_ref() == Some(&w.id)) {
+                        (self.settings.server, self.settings.email) = (w.server.clone(), w.email.clone());
+                    }
+                    (self.accounts, self.at) = (all, at);
+                }
+                Evt::Switched => {
+                    self.wipe(ctx);
+                    self.go(Screen::Starting);
+                }
+                Evt::AddAccount => {
+                    self.wipe(ctx);
+                    self.settings.email.clear();
+                    self.settings.server.clear();
+                    self.go(Screen::Login);
                 }
                 Evt::Locked => {
                     self.wipe(ctx);
@@ -1111,6 +1132,54 @@ impl App {
                 password: self.password.clone(),
             });
         }
+        if !self.accounts.is_empty() {
+            ui.add_space(8.0);
+            label(ui, "Already on this computer");
+            self.other_accounts(ui);
+        }
+    }
+
+    /// A button for each account other than the one on screen.
+    fn other_accounts(&mut self, ui: &mut Ui) {
+        let mut to = None;
+        egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+            for w in self.accounts.iter().filter(|w| self.at.as_ref() != Some(&w.id)) {
+                let b = egui::Button::new(account_text(w)).min_size(vec2(ui.available_width(), 0.0));
+                if ui.add(b).clicked() {
+                    to = Some(w.id.clone());
+                }
+            }
+        });
+        if let Some(id) = to {
+            self.h.send(Cmd::Switch(id));
+        }
+    }
+
+    /// The account on screen; opens a list of the others.
+    fn switcher(&mut self, ui: &mut Ui) {
+        let (mut to, mut add) = (None, false);
+        let mut now = self.settings.email.clone();
+        if self.accounts.iter().filter(|w| w.email == now).count() > 1 {
+            now = format!("{now} · {}", server_name(&self.settings.server));
+        }
+        egui::ComboBox::from_id_salt("account").selected_text(now).width(ui.available_width()).truncate().height(320.0).show_ui(ui, |ui| {
+            for w in &self.accounts {
+                let here = self.at.as_ref() == Some(&w.id);
+                if ui.selectable_label(here, account_text(w)).clicked() && !here {
+                    to = Some(w.id.clone());
+                }
+            }
+            ui.separator();
+            add = ui.selectable_label(false, "Add another account").clicked();
+        }).response.on_hover_text("Switch account");
+        if to.is_none() && !add {
+            return;
+        }
+        // Leaving would throw away what was typed.
+        if self.editor.is_some() {
+            return self.say("Save or cancel your changes first.");
+        }
+        self.h.send(to.map_or(Cmd::AddAccount, Cmd::Switch));
     }
 
     fn unlock(&mut self, ui: &mut Ui, enter: bool) {
@@ -1128,8 +1197,18 @@ impl App {
             self.h.send(Cmd::Unlock(self.password.clone()));
         }
         ui.add_space(4.0);
-        if ui.button("Sign out").clicked() {
-            self.h.send(Cmd::SignOut);
+        ui.horizontal(|ui| {
+            if ui.button("Sign out").clicked() {
+                self.h.send(Cmd::SignOut);
+            }
+            if ui.button("Add another account").clicked() {
+                self.h.send(Cmd::AddAccount);
+            }
+        });
+        if self.accounts.len() > 1 {
+            ui.add_space(8.0);
+            label(ui, "Switch account");
+            self.other_accounts(ui);
         }
     }
 
@@ -1233,6 +1312,8 @@ impl App {
             ui.painter().circle_filled(r.center(), 4.0, dot);
             ui.label(RichText::new(text).color(muted()).size(12.5));
         }).response.on_hover_text(tip);
+        ui.add_space(8.0);
+        self.switcher(ui);
         ui.add_space(4.0);
         // One row of icons, so the folders get the room.
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::left_to_right(Align::Center), |ui| {
@@ -1249,7 +1330,7 @@ impl App {
             if tool(ui, Icon::Gear, "Settings", muted()).clicked() {
                 self.show_settings = true;
             }
-            if tool(ui, Icon::Lock, "Lock (Ctrl+L)", muted()).clicked() {
+            if tool(ui, Icon::Lock, if self.accounts.len() > 1 { "Lock all accounts (Ctrl+L)" } else { "Lock (Ctrl+L)" }, muted()).clicked() {
                 self.h.send(Cmd::Lock);
             }
         });
@@ -1939,6 +2020,9 @@ impl App {
                     mark(ui.painter(), spot.shrink(2.0));
                     ui.label(strong("Unlock to search", 16.0));
                 });
+                if self.accounts.len() > 1 {
+                    ui.label(RichText::new(&self.settings.email).color(muted()));
+                }
                 let p = secret(ui, &mut self.password, &mut self.show_pw);
                 if std::mem::take(&mut self.focus) {
                     p.request_focus();
@@ -2665,6 +2749,19 @@ fn title(ui: &mut Ui, t: &str, sub: &str) {
     ui.label(RichText::new(sub).color(muted()));
     ui.add_space(10.0);
 }
+fn server_name(server: &str) -> &str {
+    let s = server.trim().trim_end_matches('/');
+    let s = s.split_once("://").map_or(s, |s| s.1);
+    if s.is_empty() { "bitwarden.com" } else { s }
+}
+/// An account's address, with its server and state on a second line.
+fn account_text(w: &Who) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&w.email, 0.0, egui::TextFormat::simple(FontId::proportional(14.0), ink()));
+    let more = format!("\n{} · {}", server_name(&w.server), if w.unlocked { "Unlocked" } else { "Locked" });
+    job.append(&more, 0.0, egui::TextFormat::simple(FontId::proportional(12.0), muted()));
+    job
+}
 fn label(ui: &mut Ui, t: &str) {
     ui.add_space(4.0);
     ui.label(RichText::new(t).color(muted()).size(12.5));
@@ -2997,7 +3094,9 @@ fn code_card(ui: &mut Ui, t: &Totp, locked: bool) -> bool {
     let (code, _) = t.code(now.as_secs());
     let period = t.period() as f64;
     let left = period - now.as_secs_f64() % period;
-    let part = (left / period) as f32;
+    // A new code refills the bar in a short sweep instead of a jump.
+    let sweep = 1.0 - (1.0 - ((period - left) / 0.4).min(1.0)).powi(3);
+    let part = (left / period * sweep) as f32;
     // Amber until the last ten seconds, then easing into red.
     let color = spark().lerp_to_gamma(alert(), (1.0 - left as f32 / 10.0).clamp(0.0, 1.0));
     let mut clicked = false;
@@ -3025,11 +3124,15 @@ fn code_card(ui: &mut Ui, t: &Totp, locked: bool) -> bool {
     ui.painter().rect_filled(track, 2.5, edge());
     let mut fill = track;
     fill.set_width((track.width() * part).max(5.0));
-    ui.painter().rect_filled(fill, 2.5, color);
+    // Rounding to whole pixels would make the slow end of the bar tick along.
+    ui.painter().add(egui::epaint::RectShape::filled(fill, 2.5, color).with_round_to_pixels(false));
     ui.add_space(2.0);
-    // Smooth while someone is looking; otherwise wake just for the next code.
-    let next = if ui.input(|i| i.focused) { 1.0 / 30.0 } else { left.min(1.0) };
-    ui.ctx().request_repaint_after(Duration::from_secs_f64(next.max(0.005)));
+    // In step with the screen while someone is looking; otherwise wake just for the next code.
+    if ui.input(|i| i.focused) {
+        ui.ctx().request_repaint();
+    } else {
+        ui.ctx().request_repaint_after(Duration::from_secs_f64(left.clamp(0.005, 1.0)));
+    }
     clicked
 }
 

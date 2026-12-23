@@ -63,7 +63,7 @@ impl Engine {
         }
         let Some(wish) = r.passkey.clone().filter(|w| !w.ask.is_empty() || r.cmd == "passkeys_here" || r.cmd == "passkeys_on") else { return native() };
         match r.cmd.as_str() {
-            "passkeys_on" => json!({ "state": "ready", "on": self.store.account().is_some() }),
+            "passkeys_on" => json!({ "state": "ready", "on": self.account().is_some() }),
             "passkey_result" => {
                 let Some(p) = self.passkeys.get(&wish.ask).filter(|p| p.browser == browser) else { return no(REFUSED) };
                 if p.answer.is_none() {
@@ -91,7 +91,7 @@ impl Engine {
                 if self.session.is_none() {
                     // Only bother the user if there may be a passkey for this site.
                     let known = !self.unlocked_before || self.passkey_sites.contains(&site_hash(&place.rp));
-                    if self.store.account().is_none() || !(wish.create || known) {
+                    if self.account().is_none() || !(wish.create || known) {
                         return native();
                     }
                     self.emit(Evt::Show);

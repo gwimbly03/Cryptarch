@@ -6,6 +6,7 @@ Runs on Windows and Linux.
 
 - Shows passwords saved on other devices right away
 - Fuzzy search over names, usernames, websites, folders and visible custom fields
+- Several accounts, on the same or different servers, with a switcher
 - Browser extension that fills in logins and saves new ones
 - Website icons on every login
 - Passkeys: save them and sign in with them in the browser
@@ -69,6 +70,17 @@ you sign in. Starting it again opens the copy that is already running.
 | Ctrl+F | Go to search |
 | Ctrl+L | Lock |
 | Esc | Clear search or close |
+
+## Several accounts
+
+The box below the row of icons at the bottom left shows the account you are in. Open it to
+switch or to add another one. The lock screen lists the other accounts too.
+
+- An account you have unlocked stays unlocked when you switch, so going back needs no
+  password. Locking, by hand or after a while without input, locks all of them.
+- The browser extension, quick search and SSH keys use the account on screen.
+- Accounts in the background don't get live updates. They catch up when you return.
+- **Sign out** removes only the account on screen from this computer.
 
 ## Browser extension
 
@@ -229,7 +241,7 @@ visible custom fields, in any order. Letters can be skipped: `jsmith` finds
 - Passwords, notes and hidden fields are decrypted only when you open or copy an
   item, so search doesn't look inside them.
 - Copied secrets are kept out of Windows clipboard history and cleared after 30 seconds.
-- The vault locks after 15 minutes without input. Both times are in Settings.
+- All accounts lock after 15 minutes without input. Both times are in Settings.
 - The code has not had an independent security review.
 
 ## Not supported

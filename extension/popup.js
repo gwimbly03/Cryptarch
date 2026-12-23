@@ -125,7 +125,8 @@ async function refresh() {
   status = s;
   theme(s.theme);
   if (s.state === "ready") {
-    if (before.state !== "ready") return start();
+    // Another account in the app means another vault: start over, forms included.
+    if (before.state !== "ready" || before.account !== s.account) return start();
     // Changes from other devices show up here too, but never under an open form.
     if (before.version !== s.version) {
       if (shelf === "tree") await shelves();

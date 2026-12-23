@@ -11,7 +11,7 @@ use crate::{
     model::{self, Draft, Folder, Item, Keys, Kind},
     push::{self, Push},
     send::{self, NewShare, Share},
-    store::{Account, Settings, Store},
+    store::{account_id, Account, Settings, Store},
     util::{unix_now, Recipe, Totp},
 };
 use rayon::prelude::*;
@@ -47,8 +47,14 @@ pub enum Cmd {
     /// The window regained focus; a good moment to check for changes.
     Poke,
     Settings(Settings),
+    /// Lock every account.
     Lock,
+    /// Sign out of the account on screen.
     SignOut,
+    /// Go to another account by its id. The one left stays unlocked.
+    Switch(String),
+    /// Go to the sign-in screen, keeping the accounts already here.
+    AddAccount,
     /// Register with installed browsers so the extension can reach the app.
     SetUpBrowsers,
     ForgetBrowsers,
@@ -68,8 +74,23 @@ pub enum Cmd {
     Ssh { ask: u64, allow: bool, remember: bool },
 }
 
+/// An account signed in on this computer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Who {
+    pub id: String,
+    pub email: String,
+    pub server: String,
+    pub unlocked: bool,
+}
+
 pub enum Evt {
     SignedOut(Option<String>),
+    /// All accounts, and which one is on screen. None while signing in.
+    Accounts { all: Vec<Who>, at: Option<String> },
+    /// Another account takes over; drop everything shown from the last one.
+    Switched,
+    /// Ready to sign in to one more account.
+    AddAccount,
     Locked,
     TwoFactor(Vec<u8>),
     NewDevice,
@@ -244,8 +265,10 @@ pub fn start(store: Store, notify: impl Fn(bool) + Send + Sync + 'static) -> Han
     let (push_tx, push_rx) = mpsc::unbounded_channel();
     let (ask_tx, ask_rx) = mpsc::unbounded_channel();
     rt.spawn(bridge::serve(store.dir().to_owned(), ask_tx));
+    let settings = store.settings();
+    store.migrate(&settings);
     let mut e = Engine {
-        settings: store.settings(), store, out, notify: Box::new(notify), activity: activity.clone(),
+        at: None, parked: HashMap::new(), settings, store, out, notify: Box::new(notify), activity: activity.clone(),
         attempt: None, session: None, epoch: 0, seq: 0, done_tx, push_tx, ssh_tx: None, ssh: None, passkeys: HashMap::new(), passkey_sites: HashSet::new(), unlocked_before: false,
     };
     let (ssh_tx, ssh_rx) = mpsc::unbounded_channel();
@@ -261,8 +284,13 @@ struct Engine {
     notify: Box<dyn Fn(bool) + Send + Sync>,
     activity: Arc<AtomicU64>,
     attempt: Option<Box<Attempt>>,
+    /// The account on screen, locked or not. None while signing in.
+    at: Option<String>,
     session: Option<Session>,
-    /// Bumped on lock and sign-out; replies from an earlier epoch are dropped.
+    /// Unlocked accounts that aren't on screen, by id. Their live updates are
+    /// paused; they catch up when they come back.
+    parked: HashMap<String, Session>,
+    /// Bumped on switch, lock and sign-out; replies from an earlier epoch are dropped.
     epoch: u64,
     seq: u64,
     done_tx: mpsc::UnboundedSender<(u64, Done)>,
@@ -298,7 +326,15 @@ impl Engine {
         mut ssh: mpsc::UnboundedReceiver<agent::Ask>,
     ) {
         self.switch_agent(self.settings.ssh_agent);
-        self.emit(if self.store.account().is_some() { Evt::Locked } else { Evt::SignedOut(None) });
+        let last = account_id(&self.settings.server, &self.settings.email);
+        let first = self.store.account(&last).or_else(|| self.store.accounts().into_iter().next());
+        match first {
+            Some(a) => self.show(a),
+            None => {
+                self.emit_accounts();
+                self.emit(Evt::SignedOut(None));
+            }
+        }
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -316,8 +352,7 @@ impl Engine {
     fn on_cmd(&mut self, c: Cmd) {
         match c {
             Cmd::Login { server, email, password } => {
-                self.epoch += 1;
-                self.attempt = None;
+                self.leave();
                 self.spawn(async move { Done::Prelogin(prepare(server, email, password).await) });
             }
             Cmd::Factor(f) => {
@@ -335,7 +370,7 @@ impl Engine {
                 }
             }
             Cmd::Unlock(pw) => {
-                let Some(account) = self.store.account() else { return self.sign_out(None) };
+                let Some(account) = self.account() else { return self.sign_out(None) };
                 self.epoch += 1;
                 self.spawn(async move {
                     let a = account.clone();
@@ -405,7 +440,28 @@ impl Engine {
             Cmd::Passkey { ask, choice, password, other } => self.on_passkey(ask, choice, password, other),
             Cmd::DropPasskeys => self.drop_passkeys(),
             Cmd::Lock => self.lock(),
-            Cmd::SignOut => self.sign_out(None),
+            Cmd::SignOut => {
+                self.sign_out(None);
+                // On to another account, if there is one, sooner an unlocked one.
+                let mut rest = self.store.accounts();
+                rest.sort_by_key(|a| !self.parked.contains_key(&a.id()));
+                if let Some(a) = rest.into_iter().next() {
+                    self.show(a);
+                }
+            }
+            Cmd::Switch(id) => {
+                if self.at.as_ref() != Some(&id) {
+                    if let Some(a) = self.store.account(&id) {
+                        self.leave();
+                        self.show(a);
+                    }
+                }
+            }
+            Cmd::AddAccount => {
+                self.leave();
+                self.emit_accounts();
+                self.emit(Evt::AddAccount);
+            }
         }
     }
 
@@ -489,6 +545,8 @@ impl Engine {
                 Ok((wrapped, refresh)) => match a.stretched.unwrap_key(&wrapped) {
                     Ok(user) => {
                         let account = Account {
+                            server: a.server.clone(),
+                            email: a.email.clone(),
                             kdf: a.kdf.clone(),
                             wrapped_user_key: wrapped,
                             refresh_token: user.encrypt(refresh.as_bytes()),
@@ -496,7 +554,8 @@ impl Engine {
                         self.settings.server = a.server.clone();
                         self.settings.email = a.email.clone();
                         let _ = self.store.save_settings(&self.settings);
-                        self.store.forget_account();
+                        self.parked.remove(&account.id());
+                        self.store.forget_account(&account.id());
                         if self.store.save_account(&account).is_err() {
                             self.emit(Evt::Notice("Couldn't save to disk. You'll need to sign in again next time.".into()));
                         }
@@ -520,11 +579,11 @@ impl Engine {
                 }
             },
             Done::Unlock(Ok(user), account) => {
-                let api = Urls::from_server(&self.settings.server).map(|u| Arc::new(Api::new(u)));
+                let api = Urls::from_server(&account.server).map(|u| Arc::new(Api::new(u)));
                 let refresh = user.decrypt_str(&account.refresh_token);
                 match (api, refresh) {
                     (Ok(api), Ok(refresh)) => {
-                        let cached = self.store.vault();
+                        let cached = self.store.vault(&account.id());
                         self.open(api, account, user, refresh, cached)
                     }
                     _ => self.sign_out(Some("Sign in again to continue.".into())),
@@ -651,16 +710,12 @@ impl Engine {
         }
     }
 
-    /// Start a session. With a cached vault the list appears before any network traffic.
-    fn open(&mut self, api: Arc<Api>, account: Account, user: SymKey, refresh: Secret, cached: Option<Value>) {
-        self.epoch += 1;
-        self.attempt = None;
-        self.activity.store(unix_now(), Ordering::Relaxed);
+    /// Open the live-update channel for the current epoch.
+    fn listen(&self, api: Arc<Api>, refresh: Secret) -> JoinHandle<()> {
         let (tx, epoch, dev) = (self.push_tx.clone(), self.epoch, self.settings.device_id.clone());
-        let (api2, first, token) = (api.clone(), refresh.clone(), refresh.clone());
-        let push = tokio::spawn(async move {
-            if api2.refresh_token().await.is_empty() {
-                api2.set_refresh(token).await;
+        tokio::spawn(async move {
+            if api.refresh_token().await.is_empty() {
+                api.set_refresh(refresh).await;
             }
             let (itx, mut irx) = mpsc::unbounded_channel();
             let relay = async move {
@@ -670,9 +725,83 @@ impl Engine {
                     }
                 }
             };
-            tokio::join!(push::run(api2, dev, itx), relay);
-        });
-        let icons = Icons::new(api.urls.icons.clone(), self.store.dir().join("icons"), user.clone());
+            tokio::join!(push::run(api, dev, itx), relay);
+        })
+    }
+
+    /// The account on screen, as stored.
+    fn account(&self) -> Option<Account> {
+        self.store.account(self.at.as_ref()?)
+    }
+
+    fn emit_accounts(&self) {
+        let all = self.store.accounts().into_iter().map(|a| {
+            let id = a.id();
+            let unlocked = self.parked.contains_key(&id) || (self.session.is_some() && self.at.as_ref() == Some(&id));
+            Who { id, email: a.email, server: a.server, unlocked }
+        }).collect();
+        self.emit(Evt::Accounts { all, at: self.at.clone() });
+    }
+
+    /// Step away from the account on screen. If it is unlocked it stays so in
+    /// the background, until everything locks.
+    fn leave(&mut self) {
+        self.epoch += 1;
+        self.attempt = None;
+        if self.session.is_some() {
+            // What a site was asking about belongs to this account. Requests that
+            // came while locked stay: the user may be off to the right account.
+            self.drop_passkeys();
+        }
+        if let (Some(mut s), Some(id)) = (self.session.take(), self.at.take()) {
+            s.push.abort();
+            s.ssh_waiting.clear();
+            flush(&self.store, &mut s);
+            self.parked.insert(id, s);
+        }
+        self.at = None;
+        self.passkey_sites.clear();
+        self.unlocked_before = false;
+    }
+
+    /// Bring an account to the screen, after `leave` or a sign-out.
+    fn show(&mut self, a: Account) {
+        let id = a.id();
+        self.epoch += 1;
+        (self.settings.server, self.settings.email) = (a.server, a.email);
+        let _ = self.store.save_settings(&self.settings);
+        self.at = Some(id.clone());
+        let Some(mut s) = self.parked.remove(&id) else {
+            self.emit_accounts();
+            return self.emit(Evt::Locked);
+        };
+        // Replies that were on their way when it was parked have been dropped.
+        s.push = self.listen(s.api.clone(), s.saved_refresh.clone());
+        (s.live, s.syncing, s.sync_again) = (false, false, false);
+        s.fetching.clear();
+        s.version += 1;
+        s.recheck = true;
+        let (items, folders) = (s.items.values().cloned().collect(), s.tree.clone());
+        let (found, leaks_checked) = (s.health.clone(), s.leaks_checked);
+        self.session = Some(s);
+        self.emit_accounts();
+        self.emit(Evt::Switched);
+        self.emit(Evt::Vault { items, folders });
+        self.emit(Evt::Health { found, leaks_checked });
+        self.emit_shares();
+        self.emit(Evt::Link(Link::Connecting));
+        self.resume_passkeys();
+        self.sync();
+    }
+
+    /// Start a session. With a cached vault the list appears before any network traffic.
+    fn open(&mut self, api: Arc<Api>, account: Account, user: SymKey, refresh: Secret, cached: Option<Value>) {
+        self.epoch += 1;
+        self.attempt = None;
+        self.activity.store(unix_now(), Ordering::Relaxed);
+        let (push, first, id) = (self.listen(api.clone(), refresh.clone()), refresh.clone(), account.id());
+        let icons = Icons::new(api.urls.icons.clone(), self.store.home(&id).join("icons"), user.clone());
+        self.at = Some(id);
         self.session = Some(Session {
             proven: Instant::now(), icons, pictures: HashMap::new(), fetching: HashSet::new(),
             api: api.clone(), account, profile: Value::Null, folders: vec![], collections: vec![], tree: vec![], sends: vec![], health: HashMap::new(), version: 0, items: HashMap::new(),
@@ -681,6 +810,7 @@ impl Engine {
             saved_refresh: first, dirty: false, leaks: HashMap::new(), generated: Default::default(), leaks_checked: false, recheck: false,
             ssh_allowed: HashSet::new(), ssh_waiting: HashMap::new(),
         });
+        self.emit_accounts();
         if let Some(v) = cached {
             self.load(v);
         }
@@ -908,10 +1038,13 @@ impl Engine {
         }
         let limit = self.settings.lock_minutes * 60;
         let idle = unix_now().saturating_sub(self.activity.load(Ordering::Relaxed));
-        let Some(s) = &self.session else { return };
         if limit > 0 && idle >= limit {
             return self.lock();
         }
+        for s in self.parked.values_mut() {
+            flush(&self.store, s);
+        }
+        let Some(s) = &self.session else { return };
         // Safety net for servers with live updates switched off.
         let every = if s.live { 300 } else { 20 };
         let due = s.last_poll.elapsed() > Duration::from_secs(every);
@@ -922,16 +1055,8 @@ impl Engine {
     }
 
     fn write_cache(&mut self) {
-        let Some(s) = &mut self.session else { return };
-        if let Some(r) = s.api.refresh_token_now().filter(|r| !r.is_empty() && *r != s.saved_refresh) {
-            s.account.refresh_token = s.keys.user.encrypt(r.as_bytes());
-            if self.store.save_account(&s.account).is_ok() {
-                s.saved_refresh = r;
-            }
-        }
-        if std::mem::take(&mut s.dirty) {
-            let v = json!({ "profile": s.profile, "folders": s.folders, "collections": s.collections, "sends": s.sends, "ciphers": s.items.values().map(|i| &*i.raw).collect::<Vec<_>>() });
-            let _ = self.store.save_vault(&v);
+        if let Some(s) = &mut self.session {
+            flush(&self.store, s);
         }
     }
 
@@ -971,8 +1096,17 @@ impl Engine {
         })
     }
 
+    /// Lock every account, also those not on screen.
     fn lock(&mut self) {
+        let parked = !self.parked.is_empty();
+        for (_, mut s) in self.parked.drain() {
+            flush(&self.store, &mut s);
+        }
         if self.session.is_none() {
+            // Someone may be typing a password here, so the screen stays.
+            if parked {
+                self.emit_accounts();
+            }
             return;
         }
         self.write_cache();
@@ -980,6 +1114,7 @@ impl Engine {
         self.drop_passkeys();
         self.epoch += 1;
         self.session = None;
+        self.emit_accounts();
         self.emit(Evt::Locked);
     }
 
@@ -993,8 +1128,26 @@ impl Engine {
         self.epoch += 1;
         self.session = None;
         self.attempt = None;
-        self.store.forget_account();
+        if let Some(id) = self.at.take() {
+            self.store.forget_account(&id);
+        }
+        self.unlocked_before = false;
+        self.emit_accounts();
         self.emit(Evt::SignedOut(why));
+    }
+}
+
+/// Write what changed in a session to disk, encrypted.
+fn flush(store: &Store, s: &mut Session) {
+    if let Some(r) = s.api.refresh_token_now().filter(|r| !r.is_empty() && *r != s.saved_refresh) {
+        s.account.refresh_token = s.keys.user.encrypt(r.as_bytes());
+        if store.save_account(&s.account).is_ok() {
+            s.saved_refresh = r;
+        }
+    }
+    if std::mem::take(&mut s.dirty) {
+        let v = json!({ "profile": s.profile, "folders": s.folders, "collections": s.collections, "sends": s.sends, "ciphers": s.items.values().map(|i| &*i.raw).collect::<Vec<_>>() });
+        let _ = store.save_vault(&s.account.id(), &v);
     }
 }
 

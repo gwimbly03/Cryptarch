@@ -76,7 +76,7 @@ impl Engine {
         let item = s.items.get(&r.item);
 
         match r.cmd.as_str() {
-            "status" => json!({ "state": "ready", "theme": crate::palette::for_browser(&self.settings.theme), "version": s.version, "here": here.len(), "live": s.live }),
+            "status" => json!({ "state": "ready", "account": self.at, "theme": crate::palette::for_browser(&self.settings.theme), "version": s.version, "here": here.len(), "live": s.live }),
             "logins" => {
                 let logins: Vec<Value> = here.iter()
                     .map(|i| json!({ "id": i.id, "name": i.name, "username": i.subtitle, "protected": i.reprompt })).collect();
