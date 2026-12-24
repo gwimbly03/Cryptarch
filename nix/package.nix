@@ -33,6 +33,8 @@ rustPlatform.buildRustPackage {
       ../examples
       ../assets
       ../extension
+      # The bridge test reads the Firefox extension ID at compile time.
+      ../tools/firefox.py
       ../linux
     ];
   };
