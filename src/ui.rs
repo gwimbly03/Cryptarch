@@ -3457,7 +3457,7 @@ impl App {
                     }
                     label(ui, "Browser extension");
                     ui.horizontal(|ui| {
-                        if ui.button("Set up").on_hover_text("Lets Chrome, Brave, Edge and Firefox find Cryptarch. Repeat this if you move the Cryptarch folder.").clicked() {
+                        if ui.button("Set up").on_hover_text("Lets Chromium browsers and Firefox find Cryptarch. Repeat after adding a browser or moving Cryptarch.").clicked() {
                             self.h.send(Cmd::SetUpBrowsers);
                         }
                         if ui.button("Disconnect all").clicked() {

@@ -165,6 +165,12 @@ Works in Chrome, Brave, Edge and other Chromium browsers, and in Firefox 140 or 
 4. Click the Cryptarch icon, choose **Connect**, and choose **Allow** in the app if
    both show the same code.
 
+On Linux, start each Chromium browser once before choosing **Set up**. Cryptarch
+looks for profiles in browser or vendor/browser folders under `$XDG_CONFIG_HOME`
+(default `~/.config`). Repeat setup after adding a browser, then restart it.
+Custom data directories outside this location and sandboxed browsers may need
+manual configuration. The browser must support native messaging.
+
 In Firefox, do step 1 and then add `cryptarch-firefox.xpi`, made by
 `python tools/firefox.py` or by the build on GitHub:
 

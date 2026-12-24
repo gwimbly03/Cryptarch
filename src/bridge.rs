@@ -290,6 +290,30 @@ fn install(file: &Path, _: &[u8], firefox: bool) -> bool {
     done
 }
 
+#[cfg(target_os = "linux")]
+fn chromium_dirs(config: &Path) -> Vec<PathBuf> {
+    fn children(dir: &Path) -> impl Iterator<Item = PathBuf> {
+        std::fs::read_dir(dir).into_iter().flatten().flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+    }
+
+    // Check both browser/ and vendor/browser/. Electron apps also have
+    // Local State, so require a Chromium profile as well.
+    let mut found = Vec::new();
+    for root in children(config) {
+        for dir in std::iter::once(root.clone()).chain(children(&root)) {
+            if dir.join("Local State").is_file() && children(&dir).any(|profile| {
+                let name = profile.file_name().unwrap_or_default().to_string_lossy();
+                (name == "Default" || name.starts_with("Profile ")) && profile.join("Preferences").is_file()
+            }) {
+                found.push(dir);
+            }
+        }
+    }
+    found
+}
+
 #[cfg(not(windows))]
 fn install(_: &Path, text: &[u8], firefox: bool) -> bool {
     let (config, home) = (dirs::config_dir().unwrap_or_default(), dirs::home_dir().unwrap_or_default());
@@ -298,8 +322,12 @@ fn install(_: &Path, text: &[u8], firefox: bool) -> bool {
         vec![(home.join(".mozilla"), "native-messaging-hosts"), (config.join("mozilla"), "native-messaging-hosts"),
             (config.join("Mozilla"), "NativeMessagingHosts")]
     } else {
-        ["google-chrome", "chromium", "microsoft-edge", "BraveSoftware/Brave-Browser", "Google/Chrome", "Chromium", "Microsoft Edge"]
-            .iter().map(|b| (config.join(b), "NativeMessagingHosts")).collect()
+        let dirs = ["google-chrome", "chromium", "microsoft-edge", "BraveSoftware/Brave-Browser", "BraveSoftware/Brave-Origin", "Google/Chrome", "Chromium", "Microsoft Edge"]
+            .iter().map(|b| config.join(b));
+        #[cfg(target_os = "linux")]
+        let dirs = dirs.chain(chromium_dirs(&config));
+        dirs.collect::<std::collections::BTreeSet<_>>().into_iter()
+            .map(|dir| (dir, "NativeMessagingHosts")).collect()
     };
     let mut done = false;
     for (dir, name) in places {
@@ -314,6 +342,23 @@ fn install(_: &Path, text: &[u8], firefox: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detects_chromium_profiles() {
+        let config = std::env::temp_dir().join(format!("cryptarch-profiles-{}", std::process::id()));
+        std::fs::create_dir(&config).unwrap();
+        for (dir, profile) in [("fork", "Default"), ("vendor/browser", "Profile 2"), ("electron", "Cache")] {
+            let root = config.join(dir);
+            std::fs::create_dir_all(root.join(profile)).unwrap();
+            std::fs::write(root.join("Local State"), "{}").unwrap();
+            std::fs::write(root.join(profile).join("Preferences"), "{}").unwrap();
+        }
+        let mut found = chromium_dirs(&config);
+        found.sort();
+        std::fs::remove_dir_all(&config).unwrap();
+        assert_eq!(found, [config.join("fork"), config.join("vendor/browser")]);
+    }
+
     /// The ids are repeated in files the compiler doesn't see.
     #[test]
     fn extension_ids_match() {
