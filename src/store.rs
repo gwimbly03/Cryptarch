@@ -47,7 +47,7 @@ impl Default for Settings {
             server: String::new(), email: String::new(), device_id: String::new(),
             lock_minutes: 15, clear_seconds: 30, browsers: vec![], browser_unlock: true, keep_running: true,
             shortcut: "ctrl+alt+Space".into(), ssh_agent: false, ssh_ask: true, recipe: Recipe::default(), 
-            theme: if cfg!(target_os = "linux") { "shell" } else { "dark" }.into(), tree: true, icons: true, passkeys: true, updates: true,
+            theme: if cfg!(target_os = "linux") { "shell" } else { "dark" }.into(), tree: false, icons: true, passkeys: true, updates: true,
         }
     }
 }

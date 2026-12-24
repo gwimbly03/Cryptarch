@@ -36,6 +36,7 @@ pub struct Mock {
     pub icons: Mutex<u32>,
     pub hub: broadcast::Sender<Vec<u8>>,
     pub hub_enabled: bool,
+    pub pause_sync: Mutex<Option<(std::sync::mpsc::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
     pub port: u16,
 }
 
@@ -77,6 +78,7 @@ impl Mock {
             icons: Mutex::new(0),
             hub: broadcast::channel(256).0,
             hub_enabled,
+            pause_sync: Mutex::new(None),
             port: l.local_addr().unwrap().port(),
             user,
         });
@@ -221,6 +223,13 @@ async fn serve(m: Arc<Mock>, mut s: TcpStream) {
         return;
     }
     let (status, v) = route(&m, method, path, &head, &body);
+    if path.starts_with("/api/sync") {
+        let pause = m.pause_sync.lock().unwrap().take();
+        if let Some((ready, resume)) = pause {
+            let _ = ready.send(());
+            let _ = resume.await;
+        }
+    }
     let out = if v.is_null() { String::new() } else { v.to_string() };
     let _ = s.write_all(format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}", out.len()).as_bytes()).await;
 }

@@ -57,12 +57,47 @@ pub fn shell() -> Option<Palette> {
     *SHELL.read().unwrap()
 }
 
+#[cfg(target_os = "linux")]
+mod linux;
+
+/// Named palettes use the same contrast and browser conversion as the shell.
+pub static PRESETS: std::sync::LazyLock<Vec<(&str, &str, Palette)>> = std::sync::LazyLock::new(|| {
+    [
+        ("mocha", "Catppuccin Mocha", "1e1e2e", "cdd6f4", "cba6f7", "a6e3a1", "f38ba8", "89dceb"),
+        ("latte", "Catppuccin Latte", "eff1f5", "4c4f69", "8839ef", "40a02b", "d20f39", "1e66f5"),
+        ("tokyo-night", "Tokyo Night", "1a1b26", "c0caf5", "7aa2f7", "9ece6a", "f7768e", "bb9af7"),
+        ("gruvbox", "Gruvbox", "282828", "ebdbb2", "fabd2f", "b8bb26", "fb4934", "83a598"),
+        ("dracula", "Dracula", "282a36", "f8f8f2", "bd93f9", "50fa7b", "ff5555", "ff79c6"),
+        ("cyberpunk", "Cyberpunk", "100d26", "f2efff", "fcee09", "00ffc8", "ff3864", "00eaff"),
+        ("nord", "Nord", "2e3440", "eceff4", "88c0d0", "a3be8c", "bf616a", "b48ead"),
+        ("rose-pine", "Rosé Pine", "191724", "e0def4", "ebbcba", "9ccfd8", "eb6f92", "c4a7e7"),
+        ("solarized", "Solarized Light", "fdf6e3", "586e75", "268bd2", "859900", "dc322f", "6c71c4"),
+        ("one-dark", "One Dark", "282c34", "abb2bf", "61afef", "98c379", "e06c75", "c678dd"),
+    ].into_iter().map(|(id, name, base, text, accent, green, red, symbol)| {
+        let p = from_shell(&json!({
+            "base": format!("#{base}"), "text": format!("#{text}"), "blue": format!("#{accent}"),
+            "green": format!("#{green}"), "red": format!("#{red}"), "peach": format!("#{symbol}")
+        })).expect("valid preset colors");
+        (id, name, p)
+    }).collect()
+});
+
+pub fn resolve(theme: &str) -> Option<Palette> {
+    #[cfg(target_os = "linux")]
+    linux::select(theme);
+    match theme {
+        "shell" => shell(),
+        #[cfg(target_os = "linux")]
+        "gtk" | "qt" => linux::get(theme),
+        _ => PRESETS.iter().find(|p| p.0 == theme).map(|p| p.2),
+    }
+}
+
 /// What the browser extension should look like: a theme's name, or colours.
 pub fn for_browser(theme: &str) -> Value {
-    if theme != "shell" {
-        return theme.into();
-    }
-    let Some(p) = shell() else { return "system".into() };
+    let Some(p) = resolve(theme) else {
+        return if matches!(theme, "shell" | "gtk" | "qt") { "system".into() } else { theme.into() };
+    };
     let hex = |c: u32| format!("#{c:06x}");
     json!({
         "light": p.light, "base": hex(p.base), "panel": hex(p.panel), "raised": hex(p.raised), "edge": hex(p.edge),
@@ -80,6 +115,8 @@ pub fn watch(changed: impl Fn() + Send + 'static) {
     *SHELL.write().unwrap() = read(&path);
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(700));
+        #[cfg(target_os = "linux")]
+        if linux::refresh() { changed(); }
         let now = stamp(&path);
         if now == seen {
             continue;
@@ -189,6 +226,18 @@ mod tests {
         assert!(contrast(p.ink, p.edge) >= 4.45, "{name}: text on a hovered button");
         assert!(contrast(p.edge, p.raised) > 1.05, "{name}: borders vanish");
         assert!(p.tiles.iter().all(|(b, f)| contrast(*b, *f) >= 4.45), "{name}: tiles");
+    }
+
+    #[test]
+    fn presets_reach_the_browser_and_keep_text_readable() {
+        for &(id, name, p) in PRESETS.iter() {
+            assert_eq!(for_browser(id)["base"], format!("#{:06x}", p.base));
+            for bg in [p.base, p.panel, p.raised] {
+                for fg in [p.ink, p.muted, p.spark, p.alert, p.good, p.symbol] {
+                    assert!(contrast(fg, bg) >= 4.45, "{name}");
+                }
+            }
+        }
     }
 
     #[test]

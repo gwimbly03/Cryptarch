@@ -14,7 +14,7 @@ Runs on Windows and Linux.
 - Password generator, revisions, and a check for weak, reused and leaked passwords
 - Secure links for sharing with people outside your vault
 - SSH agent, tray icon and a quick search shortcut
-- Dark and light themes, or the colors of your Linux desktop shell
+- Dark and light themes, or the colors of your Linux desktop shell, GTK or Qt
 
 This is an unofficial client. It is not made or endorsed by Bitwarden.
 
@@ -45,7 +45,7 @@ The browser extension is in `share/cryptarch/extension` of the package. `nix dev
 gives a shell with everything needed to build.
 
 Closing the window leaves the app running for the browser, the shortcut and SSH keys.
-Quit from the tray icon, or turn this off in Settings. Settings can also start it when
+Choose **Quit Cryptarch** in Settings or quit from the tray. Settings can also start it when
 you sign in. Starting it again opens the copy that is already running.
 
 ## How changes show up right away
@@ -109,7 +109,7 @@ bitwarden.com they need a paid plan. The extension lists them but opens the app 
 
 ## Backup
 
-**Back up vault** in Settings writes one file, encrypted with a password you choose. It is
+**Back up vault** in **Settings → Security** writes one file, encrypted with a password you choose. It is
 Bitwarden's password-protected export, so you can import it in Bitwarden's web vault or apps,
 on any server. Cryptarch reads it back after writing to be sure that it opens.
 
@@ -155,7 +155,7 @@ for that folder. The **+** in the extension does the same.
 
 Works in Chrome, Brave, Edge and other Chromium browsers, and in Firefox 140 or newer.
 
-1. In Cryptarch, open Settings and choose **Set up** under Browser extension.
+1. In Cryptarch, open **Settings → Connections** and choose **Set up** under Browser extension.
 2. In the browser, open the extensions page (`brave://extensions`,
    `chrome://extensions` or `edge://extensions`) and turn on **Developer mode**.
 3. Choose **Load unpacked** and pick the `extension` folder. On Windows, unzip
@@ -254,7 +254,8 @@ other shortcuts. On Wayland, programs can't claim shortcuts themselves: add one 
 The left side is one tree: your vault, then each organization with its shared folders
 (collections), with logins inside. Click a folder to open or close it. The menu at the
 top narrows the tree to favorites, one organization, a kind of item and so on.
-Settings has a second layout with a sidebar of categories beside the tree. In the
+By default, a sidebar of categories appears beside the tree. To hide it, choose
+**Settings → Appearance → Folders only**. In the
 extension, choose **Folders** in the menu. Moving items between an organization's folders
 has to be done in Bitwarden for now.
 
@@ -271,11 +272,19 @@ this off under **Show website icons** in Settings.
 
 ## Theme
 
-Settings has a dark and a light theme, or it can match your computer. The extension
+**Settings → Appearance** has light, dark and system modes, plus color previews
+for Catppuccin Mocha and Latte, Tokyo Night, Gruvbox, Dracula, Cyberpunk, Nord,
+Rosé Pine, Solarized Light and One Dark. The extension
 follows the app.
 
+On Linux, choose **Match GTK** to follow named hex colors in GTK 4 or GTK 3
+`gtk.css`, or **Match Qt** to use qt6ct or qt5ct color schemes, user Kvantum
+themes selected there, or KDE colors from `kdeglobals`. Cryptarch checks for
+changes while the option is selected. If it cannot read a palette, it follows
+your computer’s light or dark mode. These options change colors only.
+
 On Linux with the [Serpantinum](https://github.com/ilyamiro/serpantinum) shell, Cryptarch
-uses the shell's colors by default ("Match my shell"), whether they come from the wallpaper
+uses the shell's colors by default ("Shell"), whether they come from the wallpaper
 or a preset, and changes along with them. It reads `~/.local/state/serpantinum/qs_colors.json`
 (or `QS_COLORS_JSON`, `QS_STATE_DIR` and `XDG_STATE_HOME`, as the shell does). Colors that
 would be hard to read are adjusted a little. Without the shell it matches your computer.

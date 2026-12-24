@@ -252,6 +252,7 @@ struct Session {
     live: bool,
     syncing: bool,
     sync_again: bool,
+    collections_changed: u64,
     revision: Option<Value>,
     last_poll: Instant,
     saved_refresh: Secret,
@@ -790,6 +791,8 @@ impl Engine {
             Done::AddedShared(Err(e)) => self.emit(Evt::FolderAdded(Err(format!("Not saved. {e}")))),
             Done::AddedShared(Ok(v)) => {
                 let Some(s) = &mut self.session else { return };
+                self.seq += 1;
+                s.collections_changed = self.seq;
                 let id = model::text(&v, "id").unwrap_or("").to_owned();
                 s.collections.retain(|c| model::text(c, "id") != Some(&id));
                 s.collections.push(v);
@@ -800,6 +803,8 @@ impl Engine {
             }
             Done::SharedFolders { named, gone, result } => {
                 let Some(s) = &mut self.session else { return };
+                self.seq += 1;
+                s.collections_changed = self.seq;
                 s.collections.retain(|c| gone.is_none() || model::text(c, "id") != gone.as_deref());
                 for c in &mut s.collections {
                     if let Some((_, name)) = named.iter().find(|n| model::text(c, "id") == Some(&n.0)) {
@@ -1032,7 +1037,7 @@ impl Engine {
             made, proven: Instant::now(), icons, pictures: HashMap::new(), fetching: HashSet::new(),
             api: api.clone(), account, profile: Value::Null, folders: vec![], collections: vec![], tree: vec![], sends: vec![], policies: vec![], health: HashMap::new(), version: 0, items: HashMap::new(),
             keys: Arc::new(Keys { user, orgs: HashMap::new() }), touched: HashMap::new(), push,
-            live: false, syncing: true, sync_again: false, revision: None, last_poll: Instant::now(),
+            live: false, syncing: true, sync_again: false, collections_changed: 0, revision: None, last_poll: Instant::now(),
             saved_refresh: first, dirty: false, leaks: HashMap::new(), generated: Default::default(), leaks_checked: false, recheck: false,
             ssh_allowed: HashSet::new(), ssh_waiting: HashMap::new(),
         });
@@ -1067,6 +1072,9 @@ impl Engine {
         s.syncing = false;
         let again = std::mem::take(&mut s.sync_again);
         match r {
+            // A shared folder edit queues a fresh sync. Loading the older tree
+            // even briefly can drop a new destination from a pending move.
+            Ok(_) if s.collections_changed > seq => return self.sync(),
             Ok(mut v) => {
                 // Changes that arrived while the sync was running win over its snapshot.
                 let newer: Vec<String> = s.touched.iter().filter(|(_, t)| **t > seq).map(|(id, _)| id.clone()).collect();

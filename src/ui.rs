@@ -467,6 +467,7 @@ pub struct App {
     ask: Option<(Action, Zeroizing<String>, bool)>,
     confirm_trash: bool,
     show_settings: bool,
+    settings_tab: usize,
     /// A browser asking to connect: (code, fingerprint).
     pairing: Option<(String, String)>,
     updates: Option<Updater>,
@@ -552,6 +553,7 @@ impl App {
             ask: None,
             confirm_trash: false,
             show_settings: false,
+            settings_tab: 0,
             pairing: None,
             flash: HashMap::new(),
             scroll_to: false,
@@ -3410,99 +3412,124 @@ impl App {
             let (mut close, mut backup, mut install) = (false, false, false);
             let before = self.settings.clone();
             let r = egui::Modal::new("settings".into()).frame(egui::Frame::window(&ctx.style()).inner_margin(20)).show(ctx, |ui| {
-                ui.set_width(400.0);
-                title(ui, "Settings", &self.settings.email.clone());
-                egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 220.0).max(200.0)).show(ui, |ui| {
-                    ui.set_width(392.0);
-                    label(ui, "Theme");
-                    ui.horizontal(|ui| {
-                        let shell = palette::shell().is_some() || self.settings.theme == "shell";
-                        let shell = shell.then_some(("shell", "Match my shell"));
-                        for (v, t) in [("dark", "Dark"), ("light", "Light"), ("system", "Match my computer")].into_iter().chain(shell) {
-                            ui.selectable_value(&mut self.settings.theme, v.into(), t);
-                        }
-                    });
-                    label(ui, "Layout");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.settings.tree, true, "Folders only");
-                        ui.selectable_value(&mut self.settings.tree, false, "Sidebar and folders");
-                    });
-                    ui.checkbox(&mut self.settings.passkeys, "Use passkeys in connected browsers")
-                        .on_hover_text("Sites can then save passkeys here and sign you in with them. Cryptarch asks you first.");
-                    if ui.checkbox(&mut self.settings.icons, "Show website icons")
-                        .on_hover_text("Your Bitwarden server looks them up, or else the website itself is asked. Addresses in private networks are never used.").changed() {
-                        pictures(|p| *p = Pictures::default());
-                    }
-                    label(ui, "Lock when idle for");
-                    choice(ui, "lock", &mut self.settings.lock_minutes, &[(1, "1 minute"), (5, "5 minutes"), (15, "15 minutes"), (60, "1 hour"), (240, "4 hours"), (0, "Never")]);
-                    label(ui, "Clear copied secrets after");
-                    choice(ui, "clear", &mut self.settings.clear_seconds, &[(10, "10 seconds"), (30, "30 seconds"), (60, "1 minute"), (300, "5 minutes"), (0, "Never")]);
-                    ui.add_space(8.0);
-                    ui.checkbox(&mut self.settings.keep_running, "Keep running when I close the window")
-                        .on_hover_text("Needed for the browser extension, the shortcut and SSH keys. Quit from the tray icon.");
-                    if ui.checkbox(&mut self.autostart, "Start when I sign in to this computer").changed() && !platform::start_at_sign_in(self.autostart) {
-                        self.autostart = platform::starts_at_sign_in();
-                    }
-                    label(ui, "Quick search shortcut");
-                    let names = [("ctrl+alt+Space", "Ctrl+Alt+Space"), ("ctrl+shift+Space", "Ctrl+Shift+Space"), ("alt+shift+Space", "Alt+Shift+Space"), ("", "Off")];
-                    let now = names.iter().find(|n| n.0 == self.settings.shortcut).map_or(self.settings.shortcut.clone(), |n| n.1.into());
-                    egui::ComboBox::from_id_salt("shortcut").selected_text(now).width(180.0).show_ui(ui, |ui| {
-                        for (v, t) in names {
-                            ui.selectable_value(&mut self.settings.shortcut, v.into(), t);
-                        }
-                    });
-                    #[cfg(target_os = "linux")]
-                    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                        ui.label(RichText::new("On Wayland, add a shortcut for \"cryptarch --quick\" in your desktop's keyboard settings instead.").color(muted()).size(12.5));
-                    }
-                    label(ui, "Browser extension");
-                    ui.horizontal(|ui| {
-                        if ui.button("Set up").on_hover_text("Lets Chromium browsers and Firefox find Cryptarch. Repeat after adding a browser or moving Cryptarch.").clicked() {
-                            self.h.send(Cmd::SetUpBrowsers);
-                        }
-                        if ui.button("Disconnect all").clicked() {
-                            self.h.send(Cmd::ForgetBrowsers);
-                        }
-                    });
-                    ui.checkbox(&mut self.settings.browser_unlock, "Let connected browsers unlock Cryptarch")
-                        .on_hover_text("You can then type your master password in the extension. Turn this off to only ever type it here.");
-                    label(ui, "Backup");
-                    backup = ui.button("Back up vault").on_hover_text("Save an encrypted copy of everything in this account to a file.").clicked();
-                    label(ui, "Updates");
-                    ui.label(format!("This is Cryptarch {}.", update::VERSION));
-                    let button = self.update_text();
-                    if let Some(u) = &self.updates {
-                        ui.checkbox(&mut self.settings.updates, "Look for new versions")
-                            .on_hover_text("Asks GitHub every few hours. Nothing is installed until you say so.");
-                        ui.horizontal(|ui| {
-                            if let Some((text, on)) = button {
-                                install = ui.add_enabled(on, egui::Button::new(text)).clicked();
-                            } else if ui.add_enabled(u.state != State::Checking, egui::Button::new("Check now")).clicked() {
-                                u.ask(update::Ask::Check);
-                            }
-                            match u.state {
-                                State::Checking => _ = ui.label(RichText::new("Checking…").color(muted())),
-                                State::Current => _ = ui.label(RichText::new("You have the latest version.").color(muted())),
-                                _ => {}
-                            }
-                        });
-                    }
-                    label(ui, "SSH keys");
-                    ui.checkbox(&mut self.settings.ssh_agent, "Let ssh and git use the SSH keys in my vault");
-                    if self.settings.ssh_agent {
-                        ui.checkbox(&mut self.settings.ssh_ask, "Ask before each use");
-                        if cfg!(unix) {
-                            ui.label(RichText::new("Add this to your shell profile:").color(muted()).size(12.5));
-                            ui.add(egui::Label::new(RichText::new(format!("export SSH_AUTH_SOCK={}", agent::address().display())).monospace().size(12.0)).selectable(true));
-                        }
+                let width = (ctx.content_rect().width() - 64.0).clamp(300.0, 496.0);
+                ui.set_width(width);
+                title(ui, "Settings", &self.settings.email);
+                ui.horizontal_wrapped(|ui| {
+                    for (i, name) in ["Appearance", "Security", "Connections", "General", "About"].iter().enumerate() {
+                        ui.selectable_value(&mut self.settings_tab, i, *name);
                     }
                 });
-                ui.add_space(12.0);
+                ui.separator();
+                let height = (ctx.content_rect().height() - 240.0).clamp(150.0, 474.0);
+                egui::ScrollArea::vertical().id_salt(("preferences", self.settings_tab))
+                    .max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.set_width(width - 14.0);
+                    ui.spacing_mut().item_spacing.y = 7.0;
+                    ui.add_space(4.0);
+                    match self.settings_tab {
+                        0 => {
+                            theme_picker(ui, &mut self.settings.theme);
+                            label(ui, "Layout");
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut self.settings.tree, true, "Folders only");
+                                ui.selectable_value(&mut self.settings.tree, false, "Sidebar and folders");
+                            });
+                            if ui.checkbox(&mut self.settings.icons, "Show website icons")
+                                .on_hover_text("Your Bitwarden server looks them up, or else the website itself is asked. Addresses in private networks are never used.").changed() {
+                                pictures(|p| *p = Pictures::default());
+                            }
+                        }
+                        1 => {
+                            ui.label(strong("Vault protection", 16.0));
+                            label(ui, "Lock when idle for");
+                            choice(ui, "lock", &mut self.settings.lock_minutes, &[(1, "1 minute"), (5, "5 minutes"), (15, "15 minutes"), (60, "1 hour"), (240, "4 hours"), (0, "Never")]);
+                            label(ui, "Clear copied secrets after");
+                            choice(ui, "clear", &mut self.settings.clear_seconds, &[(10, "10 seconds"), (30, "30 seconds"), (60, "1 minute"), (300, "5 minutes"), (0, "Never")]);
+                            ui.add_space(8.0);
+                            label(ui, "Backup");
+                            backup = ui.button("Back up vault").on_hover_text("Save an encrypted copy of everything in this account to a file.").clicked();
+                        }
+                        2 => {
+                            ui.label(strong("Browser and SSH", 16.0));
+                            label(ui, "Browser extension");
+                            ui.horizontal(|ui| {
+                                if ui.button("Set up").on_hover_text("Lets Chromium browsers and Firefox find Cryptarch. Repeat after adding a browser or moving Cryptarch.").clicked() {
+                                    self.h.send(Cmd::SetUpBrowsers);
+                                }
+                                if ui.button("Disconnect all").clicked() {
+                                    self.h.send(Cmd::ForgetBrowsers);
+                                }
+                            });
+                            ui.checkbox(&mut self.settings.browser_unlock, "Let connected browsers unlock Cryptarch")
+                                .on_hover_text("You can then type your master password in the extension. Turn this off to only ever type it here.");
+                            ui.checkbox(&mut self.settings.passkeys, "Use passkeys in connected browsers")
+                                .on_hover_text("Sites can then save passkeys here and sign you in with them. Cryptarch asks you first.");
+                            label(ui, "SSH keys");
+                            ui.checkbox(&mut self.settings.ssh_agent, "Let ssh and git use the SSH keys in my vault");
+                            if self.settings.ssh_agent {
+                                ui.checkbox(&mut self.settings.ssh_ask, "Ask before each use");
+                                if cfg!(unix) {
+                                    ui.label(RichText::new("Add this to your shell profile:").color(muted()).size(12.5));
+                                    ui.add(egui::Label::new(RichText::new(format!("export SSH_AUTH_SOCK={}", agent::address().display())).monospace().size(12.0)).selectable(true));
+                                }
+                            }
+                        }
+                        3 => {
+                            ui.label(strong("Startup and shortcuts", 16.0));
+                            ui.checkbox(&mut self.settings.keep_running, "Keep running when I close the window")
+                                .on_hover_text("Needed for the browser extension, the shortcut and SSH keys. Use Quit in Settings or the tray to exit.");
+                            if ui.checkbox(&mut self.autostart, "Start when I sign in to this computer").changed() && !platform::start_at_sign_in(self.autostart) {
+                                self.autostart = platform::starts_at_sign_in();
+                            }
+                            label(ui, "Quick search shortcut");
+                            let names = [("ctrl+alt+Space", "Ctrl+Alt+Space"), ("ctrl+shift+Space", "Ctrl+Shift+Space"), ("alt+shift+Space", "Alt+Shift+Space"), ("", "Off")];
+                            let now = names.iter().find(|n| n.0 == self.settings.shortcut).map_or(self.settings.shortcut.clone(), |n| n.1.into());
+                            egui::ComboBox::from_id_salt("shortcut").selected_text(now).width(180.0).show_ui(ui, |ui| {
+                                for (v, t) in names {
+                                    ui.selectable_value(&mut self.settings.shortcut, v.into(), t);
+                                }
+                            });
+                            #[cfg(target_os = "linux")]
+                            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                                ui.label(RichText::new("On Wayland, add a shortcut for \"cryptarch --quick\" in your desktop's keyboard settings instead.").color(muted()).size(12.5));
+                            }
+                            label(ui, "Updates");
+                            let button = self.update_text();
+                            if let Some(u) = &self.updates {
+                                ui.checkbox(&mut self.settings.updates, "Look for new versions")
+                                    .on_hover_text("Asks GitHub every few hours. Nothing is installed until you say so.");
+                                ui.horizontal(|ui| {
+                                    if let Some((text, on)) = button {
+                                        install = ui.add_enabled(on, egui::Button::new(text)).clicked();
+                                    } else if ui.add_enabled(u.state != State::Checking, egui::Button::new("Check now")).clicked() {
+                                        u.ask(update::Ask::Check);
+                                    }
+                                    match u.state {
+                                        State::Checking => _ = ui.label(RichText::new("Checking…").color(muted())),
+                                        State::Current => _ = ui.label(RichText::new("You have the latest version.").color(muted())),
+                                        _ => {}
+                                    }
+                                });
+                            }
+                        }
+                        4 => about_page(ui, height - 8.0),
+                        _ => unreachable!(),
+                    }
+                });
+                ui.separator();
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    close = ui.button("Done").clicked();
+                    if ui.button("Quit Cryptarch").on_hover_text("Exit completely, including the tray and browser connection.").clicked() {
+                        self.quit = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                     if ui.button(RichText::new("Sign out").color(alert())).clicked() {
                         self.h.send(Cmd::SignOut);
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        close = ui.add_sized(vec2(76.0, 32.0), accent("Done")).clicked();
+                    });
                 });
             });
             self.stale |= before.tree != self.settings.tree;
@@ -3550,12 +3577,11 @@ impl App {
 impl App {
     fn follow_theme(&self, ctx: &egui::Context) {
         let system = || if ctx.input(|i| i.raw.system_theme) == Some(egui::Theme::Light) { palette::LIGHT } else { palette::DARK };
-        let want = match self.settings.theme.as_str() {
+        let want = palette::resolve(&self.settings.theme).unwrap_or_else(|| match self.settings.theme.as_str() {
             "light" => palette::LIGHT,
-            "system" => system(),
-            "shell" => palette::shell().unwrap_or_else(system),
+            "system" | "shell" | "gtk" | "qt" => system(),
             _ => palette::DARK,
-        };
+        });
         if std::mem::replace(&mut *NOW.write().unwrap(), want) != want {
             paint(ctx);
         }
@@ -3683,6 +3709,79 @@ fn account_text(w: &Who) -> egui::text::LayoutJob {
     job.append(&more, 0.0, egui::TextFormat::simple(FontId::proportional(12.0), muted()));
     job
 }
+fn about_page(ui: &mut Ui, height: f32) {
+    let size = (height * 0.30).clamp(74.0, 138.0);
+    let area = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), height));
+    let painter = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+    painter.rect_filled(area, 12, base());
+    // Fade two soft pools of the active palette into opposite corners.
+    for (x, y, color) in [(0.05, 0.08, symbol()), (0.96, 0.90, spark())] {
+        let center = area.min + vec2(x * area.width(), y * area.height());
+        for n in (1..=32).rev() {
+            let radius = area.width() * n as f32 / 46.0;
+            painter.circle_filled(center, radius, color.gamma_multiply(0.008));
+        }
+    }
+    ui.vertical_centered(|ui| {
+        ui.add_space(((height - size - 136.0) * 0.5).max(8.0));
+        let (spot, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+        mark(ui.painter(), spot);
+        ui.add_space(16.0);
+        let mut name = egui::text::LayoutJob::default();
+        name.append("Cryptarch", 0.0, egui::TextFormat::simple(FontId::proportional(32.0), ink()));
+        name.append(&format!("  v{}", update::VERSION), 0.0,
+            egui::TextFormat::simple(FontId::proportional(15.0), spark()));
+        ui.label(name);
+        ui.label(RichText::new("by @gwimbly03").color(muted()).size(13.0));
+        ui.add_space(12.0);
+        if ui.add_sized(vec2(142.0, 36.0), egui::Button::new("View on GitHub").fill(raised()).corner_radius(9))
+            .on_hover_text("Open the Cryptarch project in your browser")
+            .clicked() {
+            let _ = webbrowser::open("https://github.com/gwimbly03/Cryptarch");
+        }
+    });
+}
+
+fn theme_picker(ui: &mut Ui, theme: &mut String) {
+    ui.label(strong("Theme", 16.0));
+    ui.horizontal_wrapped(|ui| {
+        for (id, name) in [("dark", "Dark"), ("light", "Light"), ("system", "System")] {
+            ui.selectable_value(theme, id.into(), name);
+        }
+        #[cfg(target_os = "linux")]
+        for (id, name) in [("shell", "Shell"), ("gtk", "Match GTK"), ("qt", "Match Qt")] {
+            ui.selectable_value(theme, id.into(), name);
+        }
+    });
+    if matches!(theme.as_str(), "gtk" | "qt" | "shell") && palette::resolve(theme).is_none() {
+        ui.weak("No palette found. Following your computer’s light or dark mode.");
+    }
+    let cols = if ui.available_width() >= 360.0 { 2 } else { 1 };
+    ui.spacing_mut().item_spacing.x = 8.0;
+    let width = (ui.available_width() + 8.0) / cols as f32 - 8.0;
+    for row in palette::PRESETS.chunks(cols) {
+        ui.horizontal(|ui| {
+            for &(id, name, p) in row {
+                let selected = theme == id;
+                let (rect, response) = ui.allocate_exact_size(vec2(width, 42.0), egui::Sense::click());
+                response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, name));
+                if response.clicked() {
+                    *theme = id.into();
+                }
+                let hover = response.hovered() || response.has_focus();
+                let border = if selected { egui::Stroke::new(2.0_f32, spark()) }
+                    else { egui::Stroke::new(1.0_f32, if hover { ink() } else { edge() }) };
+                ui.painter().rect(rect, 7, rgb(p.base), border, egui::StrokeKind::Inside);
+                let center = rect.center();
+                ui.painter().text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(13.0), rgb(p.ink));
+                for (i, color) in [p.spark, p.symbol, p.good].iter().enumerate() {
+                    ui.painter().circle_filled(egui::pos2(rect.right() - 12.0 - 10.0 * i as f32, center.y), 3.8, rgb(*color));
+                }
+            }
+        });
+    }
+}
+
 fn label(ui: &mut Ui, t: &str) {
     ui.add_space(4.0);
     ui.label(RichText::new(t).color(muted()).size(12.5));

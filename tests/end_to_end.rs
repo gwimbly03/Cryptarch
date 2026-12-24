@@ -958,12 +958,24 @@ async fn shared_folders_change_without_touching_who_can_use_them() {
     h.send(Cmd::DeleteFolder("c4".into()));
     assert!(changed(&h).is_err() && get("c4").is_some());
 
+    // Hold a snapshot taken before Docks exists until after the add succeeds.
+    let (ready, captured) = std::sync::mpsc::channel();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    *m.pause_sync.lock().unwrap() = Some((ready, paused));
+
     // A new one is for the user alone, unless it follows the folder it is in.
     h.send(Cmd::AddShared { org: "o1".into(), name: "Audit".into(), like: None });
     let own = get(&added(&h).unwrap()).unwrap();
+    captured.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!((own["users"].as_array().unwrap().len(), own["users"][0]["id"].as_str(), own["groups"].as_array().unwrap().len()), (1, Some("m-sam"), 0));
     h.send(Cmd::AddShared { org: "o1".into(), name: "Customers/Docks".into(), like: Some("c1".into()) });
     let id = added(&h).unwrap();
+    resume.send(()).unwrap();
+    let folders = wait(&h, "sync after add", |e| match e {
+        Evt::Vault { folders, .. } => Some(folders),
+        _ => None,
+    });
+    assert!(folders.iter().any(|folder| folder.id == id), "stale sync removed Docks");
     let docks = get(&id).unwrap();
     let ids = |c: &serde_json::Value| c["users"].as_array().unwrap().iter().map(|u| (u["id"].as_str().unwrap().to_owned(), u["manage"] == true)).collect::<std::collections::BTreeSet<_>>();
     assert_eq!((ids(&docks), &docks["groups"], name(&docks)), (ids(&get("c1").unwrap()), &get("c1").unwrap()["groups"], "Customers/Docks".into()));

@@ -1,6 +1,6 @@
 [package]
 name = "cryptarch"
-version = "0.12.2"
+version = "0.12.3"
 edition = "2021"
 description = "A fast, native, unofficial desktop client for Bitwarden-compatible vaults"
 build = "build.rs"
