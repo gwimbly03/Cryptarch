@@ -706,8 +706,11 @@ impl App {
 
     /// What the update button says, and whether it can be clicked.
     fn update_text(&self) -> Option<(String, bool)> {
-        Some(match &self.updates.as_ref()?.state {
+        let updater = self.updates.as_ref()?;
+        Some(match &updater.state {
+            State::Found(v) if updater.uses_installer => (format!("Update & restart ({v})"), true),
             State::Found(v) => (format!("Update to {v}"), true),
+            State::Installing => ("Installing…".into(), false),
             State::Fetching(v) => (format!("Downloading {v}…"), false),
             State::Done(_) => ("Restart to update".into(), true),
             _ => return None,
@@ -717,6 +720,9 @@ impl App {
     fn update_now(&mut self, ctx: &egui::Context) {
         let Some(u) = &mut self.updates else { return };
         match &u.state {
+            State::Found(_) if u.uses_installer && self.editor.is_some() => self.say("Save or cancel your changes first."),
+            State::Found(_) if u.uses_installer && (self.file_busy.is_some() || self.backup.as_ref().is_some_and(|b| b.busy)) =>
+                self.say("Wait for the file to finish first."),
             State::Found(v) => {
                 u.state = State::Fetching(v.clone());
                 u.ask(update::Ask::Install);
@@ -738,6 +744,14 @@ impl App {
                 self.say(e.clone());
             }
             if let Some(u) = &mut self.updates {
+                // Restart from this unelevated process, never from the installer.
+                if u.uses_installer && matches!(s, State::Done(_)) && self.editor.is_none()
+                    && self.file_busy.is_none() && !self.backup.as_ref().is_some_and(|b| b.busy) {
+                    (self.restart, self.quit) = (true, true);
+                    if let Some(ctx) = ctx {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
                 u.state = s;
             }
         }

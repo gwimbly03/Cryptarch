@@ -20,8 +20,15 @@ This is an unofficial client. It is not made or endorsed by Bitwarden.
 
 ## Run it
 
-**Windows:** double-click `Cryptarch.exe`. Windows may show a SmartScreen warning
-because the program isn't signed.
+**Windows (64-bit)** — Run `Cryptarch-Setup.exe` and approve the administrator
+prompt. Setup installs to `C:\Program Files\Cryptarch` for all users, adds a Start
+menu entry and offers a desktop shortcut. Quit Cryptarch before upgrading or
+removing it through **Settings → Apps → Installed apps**. Removal leaves each
+user's vault and settings intact. If switching from the portable version, repeat
+browser setup and re-enable startup if needed.
+
+For portable use, run `Cryptarch.exe` directly. Windows may show a SmartScreen
+warning because the executables do not have an Authenticode signature.
 
 **Linux:** unpack `cryptarch-linux-x86_64.tar.gz` and run `./install.sh`, or just run
 `./cryptarch`. No root needed. It works with glibc 2.31 or newer (Ubuntu 20.04, Debian 11
@@ -60,7 +67,14 @@ you sign in. Starting it again opens the copy that is already running.
 
 On Windows, and on Linux after `install.sh`, Cryptarch asks GitHub every few hours whether
 there is a new version. If so, an update button appears above the icons at the bottom left.
-Click it to download, and again to restart into the new version. You can also check, or turn
+For a Program Files installation, choose **Update & restart**. Cryptarch verifies
+the installer against the signed release manifest, then asks Windows for administrator
+approval. Setup runs silently. Cryptarch checks the installed executable and restarts
+under your normal account. If you decline, you can retry later. For installations
+of 0.12.3, quit the app and run the new installer manually once.
+
+For a portable copy or Linux,
+click the button to download, and again to restart into the new version. You can also check, or turn
 this off, in Settings. Nothing about your vault is sent.
 
 Updates are signed, and Cryptarch refuses one that isn't signed with its maker's key. On
@@ -396,6 +410,15 @@ Organization keys use the `rsa` crate, which has a known timing issue
 strangers; this app only decrypts locally.
 
 ## Releases
+
+To build the Windows installer locally with NSIS 3, put the matching Windows
+x64 executable in `dist/Cryptarch.exe`, then run this from PowerShell with
+`makensis` on PATH:
+
+    makensis "/DVERSION=$(python tools/version.py)" windows/setup.nsi
+
+The output is `dist/Cryptarch-Setup.exe`. Both setup and uninstall accept `/S`
+for silent operation from an elevated shell.
 
 GitHub tests every push on Windows and Linux, unless it only changes Markdown files. It packs
 the programs when the version has no release yet, or when you start the workflow by hand under

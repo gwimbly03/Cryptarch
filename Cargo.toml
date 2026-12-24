@@ -1,6 +1,6 @@
 [package]
 name = "cryptarch"
-version = "0.12.3"
+version = "0.12.4"
 edition = "2021"
 description = "A fast, native, unofficial desktop client for Bitwarden-compatible vaults"
 build = "build.rs"
@@ -62,7 +62,7 @@ vendored-openssl = ["dep:openssl"]
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Com"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }

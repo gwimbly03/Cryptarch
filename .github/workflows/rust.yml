@@ -106,8 +106,37 @@ jobs:
         shell: bash
         run: |
           cargo build --locked --release --bin cryptarch
-          mkdir dist
+          mkdir -p dist
           cp target/release/cryptarch.exe dist/Cryptarch.exe
+      - name: Build and smoke-test Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (!(Test-Path $compiler)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          $version = python tools/version.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $compiler "/DVERSION=$version" windows/setup.nsi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $app = "$env:ProgramFiles\Cryptarch"
+          if (Test-Path $app) { throw "Unexpected existing install" }
+          $setup = Start-Process dist/Cryptarch-Setup.exe -ArgumentList /S -Wait -PassThru
+          if ($setup.ExitCode -or (Get-FileHash "$app\Cryptarch.exe").Hash -ne (Get-FileHash dist/Cryptarch.exe).Hash) {
+            throw "Windows installation failed"
+          }
+          # Keep the old image open during an in-place upgrade.
+          $old = [IO.File]::Open("$app\Cryptarch.exe", 'Open', 'Read', 'Read, Delete')
+          try {
+            $upgrade = Start-Process dist/Cryptarch-Setup.exe -ArgumentList /S -Wait -PassThru
+            if ($upgrade.ExitCode -or (Get-FileHash "$app\Cryptarch.exe").Hash -ne (Get-FileHash dist/Cryptarch.exe).Hash) {
+              throw "Windows upgrade failed"
+            }
+          } finally { $old.Dispose() }
+          $remove = Start-Process "$app\Uninstall.exe" -ArgumentList /S -Wait -PassThru
+          if ($remove.ExitCode -or (Test-Path "$app\Cryptarch.exe")) { throw "Uninstall failed" }
       - uses: actions/upload-artifact@v7
         with:
           name: cryptarch-${{ runner.os }}

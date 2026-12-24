@@ -23,6 +23,9 @@ const KEY: &str = include_str!("../assets/update.pub");
 const PURPOSE: &str = "cryptarch-update";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const FILE: &str = if cfg!(windows) { "Cryptarch.exe" } else { "cryptarch-linux-x86_64.tar.gz" };
+const SETUP: &str = "Cryptarch-Setup.exe";
+#[cfg(windows)]
+mod windows;
 const BIGGEST: u64 = 200 << 20;
 const EVERY: Duration = Duration::from_secs(6 * 3600);
 
@@ -34,6 +37,7 @@ pub enum State {
     Current,
     Found(String),
     Fetching(String),
+    Installing,
     /// In place; the next start runs it.
     Done(String),
     Failed(String),
@@ -52,6 +56,7 @@ pub struct Updater {
     pub state: State,
     /// Where the program is. Asked for early: Linux gives another answer once it is replaced.
     pub exe: PathBuf,
+    pub uses_installer: bool,
 }
 
 impl Updater {
@@ -61,17 +66,21 @@ impl Updater {
         if KEY.trim().is_empty() || !replaceable(&exe) {
             return None;
         }
+        #[cfg(windows)]
+        let uses_installer = windows::installed(&exe);
+        #[cfg(not(windows))]
+        let uses_installer = false;
         let (tx, asks) = mpsc::unbounded_channel();
         let (out, rx) = std_mpsc::channel();
         let (work, at) = (data.join("update"), exe.clone());
         std::thread::Builder::new().name("updates".into()).spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-            rt.block_on(run(at, work, automatic, asks, move |s| {
+            rt.block_on(run(at, work, uses_installer, automatic, asks, move |s| {
                 let _ = out.send(s);
                 notify();
             }));
         }).ok()?;
-        Some(Updater { tx, rx, state: State::Idle, exe })
+        Some(Updater { tx, rx, state: State::Idle, exe, uses_installer })
     }
 
     pub fn ask(&self, a: Ask) {
@@ -87,7 +96,7 @@ fn replaceable(exe: &Path) -> bool {
     cfg!(windows) || cfg!(target_os = "linux") && dirs::home_dir().is_some_and(|h| exe == h.join(".local/bin/cryptarch"))
 }
 
-async fn run(exe: PathBuf, work: PathBuf, mut automatic: bool, mut asks: mpsc::UnboundedReceiver<Ask>, tell: impl Fn(State)) {
+async fn run(exe: PathBuf, work: PathBuf, uses_installer: bool, mut automatic: bool, mut asks: mpsc::UnboundedReceiver<Ask>, tell: impl Fn(State)) {
     // A plain client: GitHub learns nothing about the vault or its server.
     let Ok(http) = reqwest::Client::builder().user_agent(concat!("Cryptarch/", env!("CARGO_PKG_VERSION"))).https_only(true)
         .connect_timeout(Duration::from_secs(15)).read_timeout(Duration::from_secs(60)).build() else { return };
@@ -127,7 +136,12 @@ async fn run(exe: PathBuf, work: PathBuf, mut automatic: bool, mut asks: mpsc::U
                     }
                 };
                 tell(State::Fetching(r.version.clone()));
-                let done = match download(&http, RELEASES, &r, FILE).await {
+                let done = match download(&http, RELEASES, &r, asset(uses_installer)).await {
+                    #[cfg(windows)]
+                    Ok(b) if uses_installer => {
+                        tell(State::Installing);
+                        windows::install(&exe, &work, &r, &b)
+                    }
                     Ok(b) => place(&exe, &work, &b).map_err(|e| format!("Couldn't replace Cryptarch: {e}. Download it from GitHub instead.")),
                     Err(e) => Err(e),
                 };
@@ -154,6 +168,10 @@ async fn run(exe: PathBuf, work: PathBuf, mut automatic: bool, mut asks: mpsc::U
             }
         }
     }
+}
+
+fn asset(installed: bool) -> &'static str {
+    if installed { SETUP } else { FILE }
 }
 
 #[derive(Deserialize, Debug)]
@@ -193,11 +211,16 @@ async fn check(http: &reqwest::Client, base: &str, key: &str, now: &str) -> Resu
 async fn download(http: &reqwest::Client, base: &str, r: &Release, name: &str) -> Result<Vec<u8>, String> {
     let want = r.files.get(name).ok_or("This update has no download for this computer.")?;
     let b = get(http, &format!("{base}/download/v{}/{name}", r.version), want.size.min(BIGGEST)).await?;
-    let hash: String = Sha256::digest(&b).iter().map(|b| format!("{b:02x}")).collect();
+    verify_file(want, &b)?;
+    Ok(b)
+}
+
+fn verify_file(want: &Entry, b: &[u8]) -> Result<(), String> {
+    let hash: String = Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect();
     if b.len() as u64 != want.size || hash != want.sha256 {
         return Err("The download was damaged. Try again later.".into());
     }
-    Ok(b)
+    Ok(())
 }
 
 async fn get(http: &reqwest::Client, url: &str, most: u64) -> Result<Vec<u8>, String> {
@@ -333,6 +356,24 @@ mod tests {
         assert!(trusted(&public(&k), text.as_bytes(), sign(&k, "file", &text).as_bytes()).is_none());
         assert!(trusted(&public(&k), text.as_bytes(), b"").is_none());
         assert!(trusted("", text.as_bytes(), sig.as_bytes()).is_none());
+    }
+
+    #[tokio::test]
+    async fn installed_updates_require_the_signed_setup_asset() {
+        assert_eq!(asset(false), FILE);
+        assert_eq!(asset(true), "Cryptarch-Setup.exe");
+        let k = key();
+        let text = manifest("2.0.0", b"setup").replace("\"app\"", "\"Cryptarch-Setup.exe\"");
+        let http = reqwest::Client::new();
+        for bytes in [b"setup", b"wrong"] {
+            let at = site(vec![
+                ("/latest/download/update.json", text.as_bytes().to_vec()),
+                ("/latest/download/update.json.sig", sign(&k, PURPOSE, &text).into_bytes()),
+                ("/download/v2.0.0/Cryptarch-Setup.exe", bytes.to_vec()),
+            ]).await;
+            let release = check(&http, &at, &public(&k), "1.0.0").await.unwrap().unwrap();
+            assert_eq!(download(&http, &at, &release, asset(true)).await.is_ok(), bytes == b"setup");
+        }
     }
 
     #[test]
