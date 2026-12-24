@@ -34,26 +34,64 @@ warning because the executables do not have an Authenticode signature.
 `./cryptarch`. No root needed. It works with glibc 2.31 or newer (Ubuntu 20.04, Debian 11
 and later). `./install.sh --remove` takes it out again.
 
-**NixOS and Nix:** the programs in the archive above won't start on NixOS, so use the
-flake. In this folder:
-
-    nix run path:.
-
-Or add it to your configuration:
-
-    inputs.cryptarch.url = "path:/path/to/cryptarch";
-    # then, in environment.systemPackages or home.packages:
-    inputs.cryptarch.packages.${pkgs.stdenv.hostPlatform.system}.default
-
-Without flakes, use `nix-build`, or `pkgs.callPackage /path/to/cryptarch/nix/package.nix { }`
-in your configuration.
-
-The browser extension is in `share/cryptarch/extension` of the package. `nix develop`
-gives a shell with everything needed to build.
-
 Closing the window leaves the app running for the browser, the shortcut and SSH keys.
 Choose **Quit Cryptarch** in Settings or quit from the tray. Settings can also start it when
 you sign in. Starting it again opens the copy that is already running.
+
+### Install on NixOS with flakes
+
+Use the flake on x86_64 or aarch64 Linux. To try Cryptarch without installing it,
+run `nix run github:gwimbly03/Cryptarch` or, from a local checkout, `nix run path:.`.
+
+For a system-wide install, edit your existing NixOS `flake.nix`. Add the
+`cryptarch` input, include it in the arguments to `outputs`, and add the
+inline module below to your host's `modules` list. Keep your existing inputs,
+host name, system, and modules. This example uses a host named `my-host`.
+
+```nix
+{
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs.cryptarch.url = "github:gwimbly03/Cryptarch";
+
+  outputs = { nixpkgs, cryptarch, ... }: {
+    nixosConfigurations.my-host = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
+      modules = [
+        ./configuration.nix
+        ({ pkgs, ... }: {
+          environment.systemPackages = [
+            cryptarch.packages.${pkgs.stdenv.hostPlatform.system}.default
+          ];
+        })
+      ];
+    };
+  };
+}
+```
+
+From the directory containing your NixOS flake, replace `my-host` with your
+configuration name and rebuild.
+
+```sh
+sudo nixos-rebuild switch --flake .#my-host
+```
+
+Open **Cryptarch** from the application menu or run `cryptarch`. To find the
+bundled browser extension, print its directory with the following command.
+
+```sh
+dirname "$(readlink -f /run/current-system/sw/bin/cryptarch)" | sed 's|/bin$|/share/cryptarch/extension|'
+```
+
+To update, run `nix flake update cryptarch` in the same directory and repeat
+the rebuild. Choose **Quit Cryptarch** in Settings and reopen it to start the
+new version.
+
+For a local checkout, set `inputs.cryptarch.url = "path:/absolute/path/to/Cryptarch";`.
+For Home Manager, use the same package expression in `home.packages` with
+`cryptarch` in scope. Without flakes, run `nix-build` from the checkout or use
+`pkgs.callPackage /path/to/Cryptarch/nix/package.nix { }` in your configuration.
+Run `nix develop` from the checkout for a development shell.
 
 ## How changes show up right away
 
@@ -64,6 +102,10 @@ you sign in. Starting it again opens the copy that is already running.
   whenever you switch back to the window.
 
 ## Updates
+
+Open **Settings → General → Check for updates** to check GitHub once.
+On Nix and development builds, checks are manual. Use your package manager
+or rebuild Cryptarch to install a newer version.
 
 On Windows, and on Linux after `install.sh`, Cryptarch asks GitHub every few hours whether
 there is a new version. If so, an update button appears above the icons at the bottom left.

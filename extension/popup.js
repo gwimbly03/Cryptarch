@@ -341,7 +341,9 @@ async function list(keep) {
   const kids = rows.map(row);
   if (here) {
     if (kids.length > count) kids.splice(count, 0, el("h2", {}, count ? "Everything else" : "All items"));
-    if (!count) kids.unshift(el("p", { className: "small", style: "margin:4px 8px 0" }, `No logins saved for ${status.host} yet.`));
+    kids.unshift(count
+      ? el("h2", { className: "site", title: status.host }, status.host)
+      : el("p", { className: "no-site" }, `No logins saved for ${status.host} yet.`));
   }
   if (shelf === "health") kids.unshift(health());
   if (!rows.length) kids.push(el("p", { className: "empty" }, query ? "Nothing matches, even allowing for typos." : shelf === "health" ? "No problems found." : "Nothing here yet."));
@@ -951,6 +953,7 @@ $("shelf").addEventListener("change", (e) => {
   $("query").value = "";
   list();
 });
+$("brand").prepend(emblem());
 $("new").append(icon("plus"));
 $("new").addEventListener("click", () => ($("menu").hidden ? addMenu() : toMenu(null)));
 document.querySelector(".find").prepend(icon("search"));

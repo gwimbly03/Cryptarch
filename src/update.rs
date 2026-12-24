@@ -57,13 +57,16 @@ pub struct Updater {
     /// Where the program is. Asked for early: Linux gives another answer once it is replaced.
     pub exe: PathBuf,
     pub uses_installer: bool,
+    pub can_install: bool,
 }
 
 impl Updater {
-    /// None where something else keeps the program up to date, such as Nix.
+    /// Managed builds can still check signed releases on request.
     pub fn start(data: &Path, automatic: bool, notify: impl Fn() + Send + 'static) -> Option<Updater> {
         let exe = std::env::current_exe().ok()?;
-        if KEY.trim().is_empty() || !replaceable(&exe) {
+        let can_install = replaceable(&exe);
+        let automatic = automatic && can_install;
+        if KEY.trim().is_empty() {
             return None;
         }
         #[cfg(windows)]
@@ -80,11 +83,13 @@ impl Updater {
                 notify();
             }));
         }).ok()?;
-        Some(Updater { tx, rx, state: State::Idle, exe, uses_installer })
+        Some(Updater { tx, rx, state: State::Idle, exe, uses_installer, can_install })
     }
 
     pub fn ask(&self, a: Ask) {
-        let _ = self.tx.send(a);
+        if self.can_install || matches!(a, Ask::Check) {
+            let _ = self.tx.send(a);
+        }
     }
 }
 
@@ -314,6 +319,20 @@ mod tests {
     use super::*;
     use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn managed_builds_only_allow_manual_checks() {
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        let updater = Updater {
+            tx, rx: std_mpsc::channel().1, state: State::Idle,
+            exe: PathBuf::new(), uses_installer: false, can_install: false,
+        };
+        updater.ask(Ask::Automatic(true));
+        updater.ask(Ask::Install);
+        updater.ask(Ask::Check);
+        assert!(matches!(requests.try_recv(), Ok(Ask::Check)));
+        assert!(requests.try_recv().is_err());
+    }
 
     fn key() -> PrivateKey {
         PrivateKey::random(&mut rand::thread_rng(), Algorithm::Ed25519).unwrap()

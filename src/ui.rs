@@ -707,6 +707,7 @@ impl App {
     /// What the update button says, and whether it can be clicked.
     fn update_text(&self) -> Option<(String, bool)> {
         let updater = self.updates.as_ref()?;
+        if !updater.can_install { return None; }
         Some(match &updater.state {
             State::Found(v) if updater.uses_installer => (format!("Update & restart ({v})"), true),
             State::Found(v) => (format!("Update to {v}"), true),
@@ -3511,20 +3512,27 @@ impl App {
                             label(ui, "Updates");
                             let button = self.update_text();
                             if let Some(u) = &self.updates {
-                                ui.checkbox(&mut self.settings.updates, "Look for new versions")
-                                    .on_hover_text("Asks GitHub every few hours. Nothing is installed until you say so.");
-                                ui.horizontal(|ui| {
-                                    if let Some((text, on)) = button {
-                                        install = ui.add_enabled(on, egui::Button::new(text)).clicked();
-                                    } else if ui.add_enabled(u.state != State::Checking, egui::Button::new("Check now")).clicked() {
+                                if u.can_install {
+                                    ui.checkbox(&mut self.settings.updates, "Look for new versions automatically")
+                                        .on_hover_text("Asks GitHub every few hours. Nothing is installed until you say so.");
+                                }
+                                if let Some((text, on)) = button {
+                                    install = ui.add_enabled(on, egui::Button::new(text)).clicked();
+                                } else {
+                                    let checking = u.state == State::Checking;
+                                    let text = if checking { "Checking…" } else { "Check for updates" };
+                                    if ui.add_enabled(!checking, egui::Button::new(text)).clicked() {
                                         u.ask(update::Ask::Check);
                                     }
-                                    match u.state {
-                                        State::Checking => _ = ui.label(RichText::new("Checking…").color(muted())),
-                                        State::Current => _ = ui.label(RichText::new("You have the latest version.").color(muted())),
+                                    match &u.state {
+                                        State::Current => { ui.label("You have the latest version."); }
+                                        State::Found(v) => { ui.label(format!("Cryptarch {v} is available. Update through your package manager or rebuild Cryptarch.")); }
+                                        State::Failed(e) => { ui.colored_label(alert(), e); }
                                         _ => {}
                                     }
-                                });
+                                }
+                            } else {
+                                ui.label("Update checks are unavailable in this build.");
                             }
                         }
                         4 => about_page(ui, height - 8.0),
