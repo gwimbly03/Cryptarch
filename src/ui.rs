@@ -168,7 +168,6 @@ struct Open {
 
 struct Editor {
     draft: Draft,
-    uris: String,
     show: bool,
     saving: bool,
     kind: Kind,
@@ -649,6 +648,7 @@ impl App {
 
     /// Drop everything decrypted, including text-field undo history.
     fn wipe(&mut self, ctx: Option<&egui::Context>) {
+        self.clip.clear_pending();
         self.health.clear();
         self.leaks_checked = false;
         self.checking = false;
@@ -1116,7 +1116,7 @@ impl App {
                     }
                 }
                 let kind = item.kind;
-                self.editor = Some(Editor { uris: draft.uris.join("\n"), draft, show: false, saving: false, kind, stale: false, site: None, typed: Instant::now() });
+                self.editor = Some(Editor { draft, show: false, saving: false, kind, stale: false, site: None, typed: Instant::now() });
                 self.focus = true;
                 return;
             }
@@ -1135,7 +1135,7 @@ impl App {
             }
             Action::CopyField(i) => {
                 let Some(f) = o.detail.fields.get(i) else { return };
-                self.clip.copy(&f.value, clear.filter(|_| f.hidden));
+                self.clip.copy(&f.value, clear.filter(|_| f.hidden || item.kind == Kind::Card));
                 f.label.clone()
             }
             _ => return,
@@ -1186,7 +1186,7 @@ impl App {
         let password = if kind == Kind::Login { self.settings.recipe.make() } else { Default::default() };
         self.editor = Some(Editor {
             draft: Draft { kind, folder, shared, special, password, custom: Some(vec![]), ..Default::default() },
-            uris: String::new(), show: false, saving: false, kind, stale: false, site: None, typed: Instant::now(),
+            show: false, saving: false, kind, stale: false, site: None, typed: Instant::now(),
         });
         self.focus = true;
     }
@@ -1373,7 +1373,6 @@ impl App {
             return self.say("Give the item a name first.");
         }
         e.saving = true;
-        e.draft.uris = e.uris.lines().map(String::from).collect();
         let d = e.draft.clone();
         self.h.send(Cmd::Save(d));
     }
@@ -1669,7 +1668,7 @@ impl App {
                 Filter::Kind(Kind::Identity) => "Identities".into(),
                 Filter::Kind(Kind::Note) => "Secure notes".into(),
                 Filter::Kind(_) => "SSH keys".into(),
-                Filter::Health => "Password health".into(),
+                Filter::Health => "Vault health".into(),
                 Filter::Archive => "Archive".into(),
                 Filter::Trash => "Trash".into(),
                 Filter::Mine => "My vault".into(),
@@ -1906,7 +1905,7 @@ impl App {
                         }
                     }
                     let bad = self.health.values().filter(|h| h.urgency() > 0).count();
-                    if shelf(ui, Icon::Shield, "Password health", Some(bad), self.filter == Filter::Health).clicked() {
+                    if shelf(ui, Icon::Shield, "Vault health", Some(bad), self.filter == Filter::Health).clicked() {
                         pick = Some(Filter::Health);
                     }
                 });
@@ -2302,7 +2301,16 @@ impl App {
     fn health_header(&mut self, ui: &mut Ui) {
         egui::Frame::new().fill(panel()).stroke(Stroke::new(1.0_f32, raised())).corner_radius(8).inner_margin(Margin::symmetric(14, 11)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(if self.leaks_checked {
+            let totals = crate::health::summary(self.health.values());
+            ui.horizontal_wrapped(|ui| {
+                for (name, n) in [("Weak", totals.weak), ("Reused", totals.reused), ("Leaked", totals.leaked),
+                    ("Expiring", totals.expiring), ("Expired", totals.expired)] {
+                    ui.label(RichText::new(format!("{name}  {n}")).strong());
+                    ui.add_space(5.0);
+                }
+            });
+            ui.label(RichText::new("Expiry covers the next 30 days. Add an Expires field as YYYY-MM-DD.").size(12.0).color(muted()));
+            ui.label(RichText::new(if self.leaks_checked && totals.unchecked == 0 {
                 "Checked for weak, reused and leaked passwords."
             } else {
                 "Weak and reused passwords. To find leaked ones too, check them with Have I Been Pwned. Only the first 5 characters of each password's hash are sent."
@@ -2438,7 +2446,7 @@ impl App {
                 let shown = !f.hidden || o.shown.contains(&n);
                 line(ui, &f.label, if shown { &f.value } else { "••••••••" }, f.hidden, |ui| {
                     if named(ui, Icon::Copy, "Copy", true).on_hover_text("Copy").clicked() {
-                        if f.hidden { act = Some(Action::CopyField(n)) } else { copy = Some(("Value", f.value.to_string())) }
+                        if f.hidden || item.kind == Kind::Card { act = Some(Action::CopyField(n)) } else { copy = Some(("Value", f.value.to_string())) }
                     }
                     if f.hidden && named(ui, if shown { Icon::EyeOff } else { Icon::Eye }, if shown { "Hide" } else { "Show" }, true).clicked() {
                         act = Some(Action::Show(n));
@@ -2556,7 +2564,7 @@ impl App {
         ui.horizontal(|ui| {
             if e.kind == Kind::Login {
                 // Show the icon once the typing stops, not for every letter.
-                let site = crate::icons::site(&e.draft.name, e.uris.lines()).filter(|_| self.settings.icons);
+                let site = crate::icons::site(&e.draft.name, e.draft.uris.iter().map(String::as_str)).filter(|_| self.settings.icons);
                 if site != e.site {
                     (e.site, e.typed) = (site, Instant::now());
                 }
@@ -2622,8 +2630,26 @@ impl App {
                 if changed {
                     self.h.send(Cmd::Settings(self.settings.clone()));
                 }
-                label(ui, "Websites, one per line");
-                input(ui, TextEdit::multiline(&mut e.uris).desired_rows(2));
+                label(ui, "Websites");
+                if e.draft.uris.is_empty() {
+                    e.draft.uris.push(String::new());
+                }
+                let mut remove = None;
+                for (index, uri) in e.draft.uris.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        let width = ui.available_width() - 40.0;
+                        ui.add_sized(vec2(width, 32.0), TextEdit::singleline(uri).hint_text("https://example.com").margin(Margin::symmetric(9, 7)));
+                        if ui.button("×").on_hover_text("Remove website").clicked() {
+                            remove = Some(index);
+                        }
+                    });
+                }
+                if let Some(index) = remove {
+                    e.draft.uris.remove(index);
+                }
+                if ui.button("Add website").clicked() {
+                    e.draft.uris.push(String::new());
+                }
                 label(ui, "One-time code secret");
                 input(ui, TextEdit::singleline(&mut *e.draft.totp).password(!e.show));
             }
@@ -3459,7 +3485,7 @@ impl App {
                             ui.label(strong("Vault protection", 16.0));
                             label(ui, "Lock when idle for");
                             choice(ui, "lock", &mut self.settings.lock_minutes, &[(1, "1 minute"), (5, "5 minutes"), (15, "15 minutes"), (60, "1 hour"), (240, "4 hours"), (0, "Never")]);
-                            label(ui, "Clear copied secrets after");
+                            label(ui, "Clear passwords, cards and secrets after");
                             choice(ui, "clear", &mut self.settings.clear_seconds, &[(10, "10 seconds"), (30, "30 seconds"), (60, "1 minute"), (300, "5 minutes"), (0, "Never")]);
                             ui.add_space(8.0);
                             label(ui, "Backup");

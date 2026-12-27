@@ -77,7 +77,7 @@ function toast(text) {
 }
 // Run a command and report problems. Returns null if it failed.
 async function run(cmd, more) {
-  const r = await send(cmd, more);
+  const r = await send(cmd, { account: status.account, ...more });
   if (!r || r.error) {
     toast(r?.error ?? "That didn't work. Try again.");
     return null;
@@ -171,8 +171,9 @@ let started = 0;
 let drawn = "";
 
 // The dock button that each view belongs to.
-const HOME = { generator: "gen", history: "gen", shares: "links", share: "links", shared: "links" };
+const HOME = { inspect: "inspectForms", generator: "gen", history: "gen", shares: "links", share: "links", shared: "links" };
 function show(name, ...kids) {
+  if (view === "list" && name !== "list") place = main.scrollTop;
   view = name;
   clearInterval(clock);
   document.body.dataset.view = name;
@@ -290,10 +291,17 @@ function unlocker() {
 }
 
 async function start() {
-  $("query").value = "";
-  shelf = status.here ? "site" : "all";
+  selecting = false;
+  selected.clear();
+  smart = JSON.parse(localStorage[smartKey()] || "[]");
+  const key = listKey();
+  const saved = rememberList && (await chrome.storage.session.get(key))[key];
+  $("query").value = saved?.query ?? "";
+  shelf = saved?.shelf || (status.here ? "site" : "all");
   await shelves();
-  await list();
+  if (!$("shelf").value) $("shelf").value = shelf = "all";
+  place = saved?.top || 0;
+  await list(!!saved);
 }
 
 async function shelves() {
@@ -311,6 +319,9 @@ async function shelves() {
       org && el("option", { value: `org:${org}` }, `All of ${group[0].org_name}`),
       ...group.map((f) => el("option", { value: `${org ? "shared" : "folder"}:${f.id}` }, "\u00a0\u00a0\u00a0".repeat(f.depth) + f.label))));
   }
+  options.push(el("option", { value: "duplicates" }, "Duplicate logins"));
+  if (smart.length) options.push(el("optgroup", { label: "Smart folders" },
+    ...smart.map((x) => el("option", { value: x.id }, x.label))));
   $("shelf").replaceChildren(...options);
   $("shelf").value = shelf;
 }
@@ -319,15 +330,20 @@ async function shelves() {
 
 let asked = 0;
 async function list(keep) {
-  const query = $("query").value;
+  const filter = smart.find((f) => f.id === shelf);
+  const query = [filter?.query, $("query").value].filter(Boolean).join(" ");
   const mine = ++asked;
   if (shelf === "tree" && !query.trim()) return tree(keep, mine);
   // Typing searches the whole vault, not only this site.
-  const r = await send("search", { query, shelf: query.trim() && (shelf === "site" || shelf === "tree") ? "all" : shelf });
+  const r = await send("search", { query, shelf: query.trim() && (shelf === "site" || shelf === "tree") ? "all" : filter?.base ?? shelf });
   if (r?.state !== "ready") return;
   // Below this site's logins comes everything else, so there is no dead end.
   const here = shelf === "site" && !query.trim();
   const rest = here ? await send("search", { query: "", shelf: "all" }) : null;
+  if (here) {
+    const preferred = (await chrome.storage.local.get("picks")).picks?.[status.host];
+    if (preferred) r.rows.sort((a, b) => Number(b.id === preferred) - Number(a.id === preferred));
+  }
   const count = r.rows.length;
   if (rest?.rows) {
     const seen = new Set(r.rows.map((x) => x.id));
@@ -345,7 +361,16 @@ async function list(keep) {
       ? el("h2", { className: "site", title: status.host }, status.host)
       : el("p", { className: "no-site" }, `No logins saved for ${status.host} yet.`));
   }
-  if (shelf === "health") kids.unshift(health());
+  if (shelf === "duplicates") {
+    for (let n = rows.length - 1; n >= 0; n--) {
+      const x = rows[n];
+      if (x.duplicate === rows[n - 1]?.duplicate) continue;
+      const pair = rows[n + 1];
+      kids.splice(n, 0, el("div", { className: "checkline" }, el("strong", {}, x.duplicate),
+        !selecting && pair?.duplicate === x.duplicate && button("Compare", () => comparePair(x, pair))));
+    }
+  }
+  if (shelf === "health") kids.unshift(health(r.summary));
   if (!rows.length) kids.push(el("p", { className: "empty" }, query ? "Nothing matches, even allowing for typos." : shelf === "health" ? "No problems found." : "Nothing here yet."));
   if (r.total > rows.length) kids.push(el("p", { className: "small", style: "margin:12px 8px 0" }, `Showing ${rows.length} of ${r.total}. Type to narrow it down.`));
   land(kids, keep);
@@ -356,28 +381,41 @@ function land(kids, keep) {
   const top = view === "list" ? main.scrollTop : place;
   const back = view !== "list";
   show("list", ...kids);
+  if (selecting) selectionBar();
   if (keep) main.scrollTop = top;
+  keepList();
   mark();
   if (back) $("query").focus();
 }
 function row(x) {
+  if (selecting) return el("label", { className: "row" },
+    el("input", { type: "checkbox", checked: selected.has(x.id), disabled: !x.editable, on: { change: (e) => {
+      if (e.target.checked && selected.size >= 100) {
+        e.target.checked = false;
+        return toast("Select up to 100 items per batch.");
+      }
+      if (e.target.checked) selected.add(x.id); else selected.delete(x.id);
+      selectionBar();
+    } } }), el("span", {}, el("b", {}, x.name), el("small", {}, x.editable ? x.line : "Unavailable for bulk edits")));
   return el("div", { className: "row", role: "option", on: { click: () => item(x.id) } },
     tile(x.name, x.site, x.id),
     el("span", {}, el("b", {}, ...marked(x.name, x.name_at)), el("small", {}, x.label ? `${x.label}: ` : "", ...marked(x.line, x.line_at))),
-    x.login && !x.protected && copyPassword(x),
+    x.login && !x.protected && copyLoginField(x, "username", "person"),
+    x.login && !x.protected && copyLoginField(x, "password", "key"),
     x.here && !x.protected ? button("Fill", (e) => { e.stopPropagation(); fill(x); }, "fill") : null);
 }
 
 // Seen on the row under the pointer, for the thing people come here for most.
-function copyPassword(x) {
-  const b = tool("key", "Copy password", async (e) => {
+function copyLoginField(x, field, symbol) {
+  const b = tool(symbol, `Copy ${field}`, async (e) => {
     e.stopPropagation();
-    if (!(await run("copy", { item: x.id, field: "password" }))) return;
+    if (!(await run("copy", { item: x.id, field }))) return;
     b.replaceChildren(icon("check"));
     b.classList.add("done");
-    toast("Password copied");
-    setTimeout(() => { b.replaceChildren(icon("key")); b.classList.remove("done"); }, 1400);
+    toast(field === "username" ? "Username copied" : "Password copied");
+    setTimeout(() => { b.replaceChildren(icon(symbol)); b.classList.remove("done"); }, 1400);
   });
+  if (x.here) draggableField(b, x.id, field);
   return b;
 }
 
@@ -432,10 +470,23 @@ async function tree(keep, mine) {
 function mark() {
   main.querySelectorAll(".row").forEach((e, n) => e.classList.toggle("on", n === on));
 }
-function health() {
-  return el("div", { className: "group", style: "padding:12px 13px" }, el("div", {},
-    el("p", { className: "small", style: "margin-bottom:9px" }, "To find leaked passwords, check them with Have I Been Pwned. Only the first 5 characters of each password's hash are sent."),
-    button("Check for leaks", async (e) => { e.target.textContent = "Checking…"; e.target.disabled = true; await run("leaks"); })));
+function health(summary = {}) {
+  const counts = el("div", { className: "health-counts" });
+  for (const [key, title] of [["weak", "Weak"], ["reused", "Reused"], ["leaked", "Leaked"], ["expiring", "Expiring"], ["expired", "Expired"]]) {
+    const n = summary?.[key];
+    counts.append(el("div", {}, el("strong", { className: n ? "attention" : "" }, n ?? "–"), el("small", {}, title)));
+  }
+  return el("section", { className: "inspection" }, counts,
+    el("p", { className: "small" }, "Expiring within 30 days. Cards use their expiry month. Other items use an Expires field in YYYY-MM-DD format."),
+    el("p", { className: "small" }, (summary?.unchecked ? `${summary.unchecked} logins still need a leak check. ` : "") +
+      "A leak check sends only the first five characters of each password hash to Have I Been Pwned."),
+    button("Check for leaks", async (e) => {
+      const b = e.currentTarget;
+      b.textContent = "Checking…";
+      b.disabled = true;
+      await run("leaks");
+      setTimeout(() => { b.disabled = false; b.textContent = "Check again"; }, 4000);
+    }, "wide"));
 }
 
 async function fill(x, anyway) {
@@ -444,8 +495,14 @@ async function fill(x, anyway) {
   if (r?.elsewhere) {
     show("confirm", el("p", { className: "lead", style: "font-size:16px" }, `${x.name} isn't saved for ${status.host}`),
       el("p", {}, "Fake sites often look like the real one. Check the address before you go on."));
+    if (r.similar) {
+      main.prepend(el("div", { className: "lookalike", role: "alert" },
+        el("strong", {}, "Possible lookalike domain"),
+        el("p", {}, `Saved domain: ${r.similar}`),
+        el("p", {}, `Current host: ${new URL(r.confirm.url).host}`)));
+    }
     bar(() => item(x.id), "Different site");
-    return foot(button("Fill in anyway", () => fill(x, true), "bad wide"), button("Go back", () => item(x.id), "go wide"));
+    return foot(button("Fill in anyway", () => fill(x, r.confirm), "bad wide"), button("Go back", () => item(x.id), "go wide"));
   }
   toast(r?.error ?? "That didn't work. Try again.");
 }
@@ -487,6 +544,7 @@ async function item(id, quiet) {
   const line = (label, value, field, hidden, problem, ...extra) => {
     if (!value) return null;
     const out = el("output", { className: hidden ? "mono" : "" }, hidden ? "••••••••••••" : value);
+    if (r.login && r.here && ["username", "password"].includes(field)) draggableField(out, id, field);
     const eye = hidden && peek((now) => out.replaceChildren(...(now ? colored(value) : ["••••••••••••"])));
     return el("div", { className: "field" }, el("div", {}, el("small", {}, label), out, problem && el("small", { className: "bad" }, problem)), ...extra, eye, field !== null && copy(field, label));
   };
@@ -713,7 +771,19 @@ async function edit(r, type) {
   const [name, nameBox] = box("Name", "input", { value: r.name });
   const [user, userBox] = box("Username", "input", { value: r.username });
   const [pass, passBox] = box("Password", "input", { value: r.password, type: "password", className: "mono" });
-  const [uris, urisBox] = box("Websites, one per line", "textarea", { value: r.uris.join("\n"), rows: 2 });
+  const uris = el("div");
+  const addWebsite = (value = "") => {
+    const field = el("input", { value, placeholder: "https://example.com", inputMode: "url", autocomplete: "off", spellcheck: false, ariaLabel: "Website", style: "min-width:0;flex:1" });
+    const row = el("div", { className: "acts", style: "flex-wrap:nowrap;margin-bottom:6px" }, field, tool("trash", "Remove website", () => {
+      const next = row.nextElementSibling ?? row.previousElementSibling;
+      row.remove();
+      (next?.querySelector("input") ?? addWebsite()).focus();
+    }));
+    uris.append(row);
+    return field;
+  };
+  (r.uris.length ? r.uris : [""]).forEach(addWebsite);
+  const urisBox = el("div", {}, el("label", {}, "Websites"), uris, button("Add website", () => addWebsite().focus()));
   const [totp, totpBox] = box("One-time code secret", "input", { value: r.totp, type: "password" });
   const [notes, notesBox] = box("Notes", "textarea", { value: r.notes, rows: 3 });
   // Where it goes. An item can go into an organization, always in one of its
@@ -775,7 +845,7 @@ async function edit(r, type) {
   const body = form(async () => {
     if (owner.value && !folder.value && !fixed) return toast("Choose a folder first.");
     save.disabled = true;
-    const draft = { kind: type, special: [...own].map(([k, e]) => [k, e.value]), shared: owner.value ? folder.value : null, name: name.value, username: user.value, password: r.login ? pass.value : "", totp: totp.value, uris: uris.value.split("\n"), notes: notes.value, folder: own_org ? r.folder : owner.value ? null : folder.value || null, favorite: star.checked, custom: custom() };
+    const draft = { kind: type, special: [...own].map(([k, e]) => [k, e.value]), shared: owner.value ? folder.value : null, name: name.value, username: user.value, password: r.login ? pass.value : "", totp: totp.value, uris: [...uris.querySelectorAll("input")].map(e => e.value.trim()).filter(Boolean), notes: notes.value, folder: own_org ? r.folder : owner.value ? null : folder.value || null, favorite: star.checked, custom: custom() };
     const done = await run("edit", { item: r.id ?? "", draft });
     save.disabled = false;
     if (done) {
@@ -876,12 +946,17 @@ const show_item = (id) => item(id);
 const STYLES = [["Random", "Random"], ["Words", "Words"], ["Memorable", "Memorable"]];
 async function recipe(use) {
   const wrap = el("div", { className: "opts" });
+  const site = status.origin && "recipe:" + status.origin;
   let r = null;
+  const saved = site && (await chrome.storage.local.get(site))[site];
+  let personal = !!saved;
   const make = async (change) => {
-    const g = await run("generate", change ? { recipe: { ...r, ...change } } : {});
+    const options = change ? { ...r, ...change } : (personal ? r || saved : null);
+    const g = await run("generate", options ? { recipe: options, field: personal ? "site" : "" } : {});
     if (!g) return;
     const redraw = !r || r.style !== g.recipe.style;
     r = g.recipe;
+    if (personal && change) await chrome.storage.local.set({ [site]: r });
     use(g.password, g.bits);
     if (redraw) draw();
   };
@@ -901,6 +976,12 @@ async function recipe(use) {
         ...(random ? [check("Symbols", "symbols")] : [check("Capitals", "capitals"), check("Number", "number"), el("label", { className: "check" }, "Between words", between)])));
   };
   wrap.again = () => make();
+  wrap.preference = site && el("label", { className: "check site-recipe" }, "Remember settings for " + status.host,
+    el("input", { type: "checkbox", checked: personal, on: { change: async (e) => {
+      personal = e.target.checked;
+      if (personal) await chrome.storage.local.set({ [site]: r });
+      else { await chrome.storage.local.remove(site); r = null; await make(); }
+    } } }));
   await make();
   return wrap;
 }
@@ -915,7 +996,7 @@ async function generator() {
     meter.style.setProperty("--tone", `var(--${["alert", "spark", "good", "good"][level - 1]})`);
     [...meter.children].forEach((x, n) => x.classList.toggle("on", n < level));
   });
-  show("generator", out, meter, note, opts);
+  show("generator", out, meter, note, opts.preference, opts);
   bar(() => list(true), "Password generator", button("History", history));
   foot(button("Another", () => opts.again(), "wide"), button("Copy", async () => {
     if (await run("copy_generated")) toast("Copied");
@@ -926,7 +1007,10 @@ async function generator() {
 async function history() {
   const r = await run("made");
   if (!r) return;
-  show("history", el("p", { style: "margin-left:2px" }, "Passwords you copied or used on a site."),
+  const here = (m) => !!status.host && m.site === status.host;
+  r.made.sort((a, b) => Number(here(b)) - Number(here(a)));
+  show("history", el("p", { style: "margin-left:2px" }, r.made.some(here) ?
+    `Passwords for ${status.host} appear first. Copy one to retry registration.` : "Passwords you copied or used on a site."),
     !r.made.length && el("p", { className: "empty", style: "padding-top:90px" }, "Nothing yet."),
     r.made.length > 0 && group(...r.made.map((m) => {
       const out = el("output", { className: "mono" }, "••••••••••••");
@@ -945,9 +1029,162 @@ async function history() {
   }, "wide"));
 }
 
+// Searches only survive a popup close when explicitly enabled. Keep them
+// out of persistent extension storage, and separate accounts and hosts.
+const listKey = () => "position:" + JSON.stringify([status.account, status.host]);
+let rememberList = localStorage.rememberList === "yes";
+function keepList() {
+  if (!rememberList || view !== "list" || status.state !== "ready") return;
+  chrome.storage.session.set({ [listKey()]: { query: $("query").value, shelf, top: main.scrollTop } });
+}
+main.addEventListener("scroll", keepList);
+addEventListener("pagehide", keepList);
+async function setRemember(enabled) {
+  rememberList = enabled;
+  localStorage.rememberList = enabled ? "yes" : "no";
+  if (enabled) {
+    await chrome.storage.session.set({ [listKey()]: { query: $("query").value, shelf, top: place } });
+  } else {
+    const entries = await chrome.storage.session.get(null);
+    await chrome.storage.session.remove(Object.keys(entries).filter((k) => k.startsWith("position:")));
+  }
+  toast(enabled ? "Search and scroll will be remembered" : "Saved positions cleared");
+}
+
+let smart = [];
+const smartKey = () => "smart:" + status.account;
+function smartEditor() {
+  const name = el("input", { placeholder: "Folder name", maxLength: 60, "aria-label": "Folder name" });
+  const query = el("input", { placeholder: "Search terms", value: $("query").value, maxLength: 200, "aria-label": "Search terms" });
+  const base = $("shelf").cloneNode(true);
+  base.removeAttribute("id");
+  base.setAttribute("aria-label", "Look in");
+  for (const o of [...base.options]) if (o.value.startsWith("smart:") || ["tree", "site", "duplicates"].includes(o.value)) o.remove();
+  base.value = [...base.options].some((o) => o.value === shelf) ? shelf : "all";
+  const save = () => { localStorage[smartKey()] = JSON.stringify(smart); };
+  show("smart", el("p", {}, "Save a search for this vault. Its results update as items change."),
+    el("section", { className: "inspection stack" }, name, base, query, button("Save smart folder", async () => {
+      if (!name.value.trim() || !query.value.trim()) return toast("Enter a folder name and search terms.");
+      shelf = "smart:" + crypto.randomUUID();
+      smart.push({ id: shelf, label: name.value.trim(), query: query.value.trim(), base: base.value });
+      save();
+      $("query").value = "";
+      await shelves();
+      list();
+    }, "go wide")),
+    ...smart.map((f) => group(el("div", { className: "field" }, el("div", {}, el("b", {}, f.label), el("small", {}, f.query)),
+      tool("trash", "Remove saved search", async () => {
+        smart = smart.filter((x) => x.id !== f.id);
+        if (shelf === f.id) shelf = "all";
+        save();
+        await shelves();
+        smartEditor();
+      })))));
+  bar(() => list(true), "Smart folders");
+}
+
+let selecting = false;
+const selected = new Set();
+async function selectItems(on) {
+  selecting = on;
+  selected.clear();
+  await list(true);
+}
+function selectionBar() {
+  foot(button("Cancel", () => selectItems(false)), button("Select all", () => {
+    for (const x of rows) if (x.editable && selected.size < 100) selected.add(x.id);
+    list(true);
+  }), button(`Edit (${selected.size})`, () => {
+    if (!selected.size) return toast("Select an item first.");
+    const move = el("select", { "aria-label": "Destination" }, el("option", { value: "" }, "No folder"),
+      ...folders.filter((f) => !f.org).map((f) => el("option", { value: f.id }, f.name)));
+    const items = [...selected];
+    const apply = async (field) => {
+      show("working", el("p", {}, "Saving changes…"));
+      const result = await run("batch", { items, field, name: move.value });
+      if (result) toast(`${result.done} updated. Undo is under More.`);
+      await selectItems(false);
+    };
+    show("bulk", el("section", { className: "inspection stack" }, move,
+      button("Move to folder", () => apply("move"), "go wide"), button("Add to favorites", () => apply("favorite")),
+      button("Remove from favorites", () => apply("unfavorite")), button("Move to trash", () => {
+        foot(button("Cancel", () => foot()), button(`Trash ${items.length} items?`, () => apply("trash"), "bad"));
+      }, "bad")));
+    bar(() => list(true), `${items.length} selected`);
+  }, "go"));
+}
+function comparePair(keep, other) {
+  show("compare", el("p", {}, "The first login keeps its name and folder. Notes and favorites are combined. The second login moves to Trash only after the first saves."),
+    ...[keep, other].map((x, n) => el("section", { className: "inspection" }, el("small", {}, n ? "Move to trash" : "Keep"),
+      el("strong", {}, x.name), el("p", {}, x.duplicate), button("Review login", () => item(x.id)))),
+    el("p", { className: "small" }, "Merging stops if passwords, website rules or codes differ, or if the second login has fields, files, history or passkeys."));
+  bar(() => list(true), "Review duplicates");
+  foot(button("Swap", () => comparePair(other, keep)), button("Merge and trash", async (e) => {
+    e.currentTarget.disabled = true;
+    const result = await run("combine", { item: keep.id, other: other.id, revisions: [keep.revision, other.revision] });
+    if (result) toast("Merged. Undo is under More.");
+    list(true);
+  }, "go"));
+}
+function draggableField(node, item, field) {
+  node.draggable = true;
+  node.title ||= `Drag ${field} to a matching HTTPS site`;
+  node.addEventListener("dragstart", (e) => {
+    if (!e.isTrusted) return;
+    const token = crypto.randomUUID();
+    e.dataTransfer.clearData();
+    e.dataTransfer.setData("application/x-cryptarch", field + ":" + token);
+    e.dataTransfer.effectAllowed = "copy";
+    send("drag", { token, item, field });
+  });
+}
+
+async function preferences() {
+  const prefs = await chrome.storage.local.get(["never", "inline", "aliasConfig", "picks"]);
+  const check = (text, checked, action) => el("label", { className: "check" }, text,
+    el("input", { type: "checkbox", checked, on: { change: (e) => action(e.target.checked) } }));
+  const type = el("select", { "aria-label": "Alias type" }, el("option", { value: "plus" }, "Plus addressing"), el("option", { value: "catch" }, "Catch-all domain"));
+  type.value = prefs.aliasConfig?.kind ?? "plus";
+  const address = el("input", { "aria-label": "Alias address or domain", value: prefs.aliasConfig?.address || "", placeholder: "you@example.com or example.com" });
+  const save = async () => {
+    const value = address.value.trim();
+    const ok = type.value === "plus" ? /^[^@+\s]+@[^@\s]+\.[^@\s]+$/.test(value) : /^(?:[a-z0-9-]+\.)+[a-z]{2,}$/i.test(value);
+    if (!ok) return toast("Check the address or domain.");
+    await chrome.storage.local.set({ aliasConfig: { kind: type.value, address: value } });
+    toast("Alias settings saved");
+  };
+  const never = prefs.never || [];
+  show("settings",
+    el("section", { className: "inspection stack" }, el("strong", {}, "Browser preferences"),
+      check("Remember search and scroll", rememberList, setRemember),
+      el("small", {}, "For this browser session, separately for each vault and site. Turning this off clears recent searches and positions. Smart folders are kept."),
+      check("Inline field buttons", prefs.inline !== false, (inline) => chrome.storage.local.set({ inline })),
+      el("small", {}, "Reload open pages after changing inline buttons."),
+      status.host && prefs.picks?.[status.host] && button("Forget last login for this site", async () => {
+        delete prefs.picks[status.host];
+        await chrome.storage.local.set({ picks: prefs.picks });
+        preferences();
+      })),
+    el("section", { className: "inspection stack" }, el("strong", {}, "Email aliases"), type, address,
+      el("small", {}, "Use a mailbox that accepts plus tags or a domain you already forward. Plus tags expose your base address. Settings are stored locally in this browser."),
+      button("Save alias settings", save, "go"), prefs.aliasConfig && button("Remove alias settings", async () => { await chrome.storage.local.remove("aliasConfig"); preferences(); }),
+      el("small", {}, "Right-click an email field and choose Create email alias.")),
+    el("section", { className: "inspection stack" }, el("strong", {}, "Never save"),
+      status.host && !never.includes(status.host) && button("Exclude " + status.host, async () => {
+        if (await run("exclude_site", { host: status.host })) { await refresh(); preferences(); }
+      }),
+      !never.length && el("small", {}, "No sites excluded."),
+      ...never.map((host) => el("div", { className: "checkline" }, el("span", {}, host), button("Allow", async () => {
+        await send("allow_saving", { host });
+        await refresh();
+        preferences();
+      })))));
+  bar(() => list(true), "Extension settings");
+}
+
 // ---- controls ----
 
-$("query").addEventListener("input", () => list());
+$("query").addEventListener("input", () => { keepList(); list(); });
 $("shelf").addEventListener("change", (e) => {
   shelf = e.target.value;
   $("query").value = "";
@@ -969,14 +1206,138 @@ const dock = (id, name, text, click) => {
   const b = el("button", { type: "button", id, on: { click } }, icon(name), text);
   $("dock").append(b);
 };
+const fieldTitle = (key) => ({
+  number: "Card number", code: "Security code", expYear: "Expiry year", expMonth: "Expiry month",
+  expiry: "Expiry", cardholderName: "Cardholder", address1: "Address", address2: "Address line 2", address3: "Address line 3",
+}[key] ?? key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/^./, (c) => c.toUpperCase()));
+
+async function inspectForms() {
+  show("inspect", el("p", {}, "Checking form fields…"));
+  bar(() => list(true), "Autofill", button("Rescan", inspectForms));
+  const scan = await send("inspect");
+  if (view !== "inspect") return;
+  if (!scan || scan.error) return main.replaceChildren(el("p", {}, scan?.error || "Refresh this tab and try again."));
+  const out = [];
+  const providers = new Map();
+  for (const frame of scan.frames) {
+    if (!frame.fields.length) continue;
+    if (!providers.has(frame.origin)) providers.set(frame.origin, []);
+    providers.get(frame.origin).push(frame);
+  }
+  if (!providers.size) out.push(el("p", {}, "No supported fields found. Open the form and rescan. Some embedded pages block extension access."));
+  for (const [provider, frames] of providers) {
+    const embedded = provider !== scan.site;
+    const targets = frames.filter((f) => f.keys.length);
+    const section = el("section", { className: "inspection" },
+      el("small", {}, embedded ? "Embedded on " + scan.site : "Current site"),
+      el("strong", {}, provider));
+    if (embedded) section.append(el("p", {}, "Login and identity filling are blocked here because this frame belongs to another site."));
+    if (targets.length && scan.secure) {
+      const keys = [...new Set(targets.flatMap((f) => f.keys))];
+      section.append(el("p", {}, "Only choose a card if you trust this site to receive " + keys.map(fieldTitle).join(", ").toLowerCase() + "."));
+      if (!scan.cards.length) section.append(el("p", {}, "No saved cards available."));
+      const actions = el("div");
+      for (const card of scan.cards) {
+        actions.append(button([card.name, card.line].filter(Boolean).join(" · "), async () => {
+          actions.replaceChildren(el("p", {}, "Filling…"));
+          const result = await send("approve_payment", {
+            site: scan.site, tabId: scan.tabId, item: card.id, provider,
+            frames: targets.map(({ frameId, token, keys }) => ({ frameId, token, keys })),
+          });
+          const text = result?.error || (!result ? "Page unavailable. Rescan to retry." :
+            `Filled ${result.filled} of ${result.total} fields.` + (result.filled < result.total ? " Check for missing card details or changed fields, then rescan." : ""));
+          actions.replaceChildren(el("p", { role: "status" }, text));
+        }, "wide"));
+      }
+      section.append(actions);
+    }
+    for (const frame of frames) {
+      if (frames.length > 1) section.append(el("small", {}, frame.frameId ? "Embedded frame " + frame.frameId : "Main page"));
+      frame.fields.forEach(({ kind, reason }, index) => {
+        const why = !scan.secure && reason === "Choose a card below" ? "Checkout requires HTTPS" :
+          embedded && /identity|login|generate/.test(reason) ? "Different site from the main page" : reason;
+        const explanation = frame.disabled ? "Never fill is set for this site" : why !== "Recognized login field" ? why :
+          !status.here ? "No matching login on this site" : !status.automatic ? "Manual selection required" :
+          status.here > 1 ? "Choose a matching login" : why;
+        section.append(el("div", { className: "diagnosis" }, el("span", {}, `${index + 1}. ${fieldTitle(kind)}`), el("small", {}, explanation)));
+      });
+    }
+    out.push(section);
+  }
+  main.replaceChildren(...out);
+  foot(button("Recover a generated password", history, "wide"));
+}
+
 dock("vault", "key", "Vault", () => list(true));
+dock("inspectForms", "search", "Autofill", inspectForms);
 dock("gen", "dice", "Generator", generator);
 dock("links", "link", "Links", shares);
+// Release control on disable so the browser restores its previous preference.
+function defaultManagerSetting() {
+  const api = globalThis.browser ?? chrome;
+  const permission = { permissions: ["privacy"] };
+  const toggle = el("input", { type: "checkbox", disabled: true });
+  const label = el("label", { className: "check" }, toggle, "Make Cryptarch the default password manager");
+  label.title = "Turn off this browser’s built-in password save prompts. Existing passwords stay in the browser.";
+  async function refreshSetting() {
+    toggle.checked = false;
+    toggle.disabled = false;
+    if (!await api.permissions.contains(permission)) return;
+    const setting = api.privacy?.services?.passwordSavingEnabled;
+    const state = await setting?.get({});
+    toggle.checked = state?.levelOfControl === "controlled_by_this_extension" && !state.value;
+    toggle.disabled = !toggle.checked && state?.levelOfControl !== "controllable_by_this_extension";
+    if (toggle.disabled) label.title = "The browser or another extension controls password saving.";
+  }
+  toggle.addEventListener("change", async () => {
+    toggle.disabled = true;
+    try {
+      if (toggle.checked && !await api.permissions.request(permission)) return;
+      const setting = api.privacy?.services?.passwordSavingEnabled;
+      const state = await setting?.get({});
+      if (toggle.checked && state?.levelOfControl === "controllable_by_this_extension") {
+        await setting.set({ value: false });
+        toast("Browser password save prompts turned off");
+      } else if (!toggle.checked && state?.levelOfControl === "controlled_by_this_extension") {
+        await setting.clear({});
+        toast("Browser password preference restored");
+      } else {
+        toast("This browser controls password saving");
+      }
+    } catch {
+      toast("Couldn't change browser password saving");
+    } finally {
+      await refreshSetting().catch(() => { toggle.disabled = true; });
+    }
+  });
+  refreshSetting().catch(() => { toggle.disabled = true; });
+  return label;
+}
+
 dock("more", "more", "More", () => {
   if (!$("menu").hidden) return toMenu(null);
   const entry = (name, text, act) => el("button", { type: "button", on: { click: async () => { toMenu(null); await act(); } } }, icon(name), el("span", {}, text));
   const auto = el("input", { type: "checkbox", checked: status.auto, on: { change: (e) => send("auto", { on: e.target.checked }) } });
+  const host = status.host;
+  const mode = el("select", { "aria-label": "Autofill on this site", on: { change: async (e) => {
+    const value = e.target.value;
+    if (!await run("site_mode", { host, mode: value })) return;
+    await refresh();
+    toMenu(null);
+    if (view === "inspect") await inspectForms();
+    toast("Autofill preference saved");
+  } } }, ...[["default", "Use global setting"], ["always", "Always fill"], ["ask", "Ask first"], ["never", "Never fill"]]
+    .map(([value, text]) => el("option", { value, selected: status.mode === value }, text)));
   toMenu($("more"),
+    host && el("label", { className: "site-mode" }, el("strong", {}, host), mode),
+    entry("pencil", "Extension settings", preferences),
+    entry("folder", "Smart folders", smartEditor),
+    entry("check", "Select items", () => selectItems(true)),
+    entry("back", "Undo last change", async () => {
+      const result = await run("undo_changes");
+      if (result) { toast("Undone"); await selectItems(false); }
+    }),
+    defaultManagerSetting(),
     el("label", { className: "check" }, auto, "Fill in logins automatically"),
     ...(status.never ? [entry("save", "Offer to save logins here again", async () => { await send("allow_saving"); toast("Turned back on for this site"); })] : []),
     ...((status.accounts?.length ?? 0) > 1 ? [el("hr"), ...status.accounts.map((a) => {
@@ -1023,7 +1384,7 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     return list(true);
   }
-  if (view !== "list" || document.activeElement !== $("query")) return;
+  if (selecting || view !== "list" || document.activeElement !== $("query")) return;
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     e.preventDefault();
     on = Math.max(0, Math.min(rows.length - 1, on + (e.key === "ArrowDown" ? 1 : -1)));
@@ -1039,7 +1400,7 @@ document.addEventListener("keydown", (e) => {
 // After the files are updated the browser keeps running the old background
 // script beside this new window. Restart the extension then; the next time it
 // is opened, both are new. At most once a minute, in case that doesn't help.
-const BUILD = 5;
+const BUILD = 8;
 async function open() {
   if ((await send("build").catch(() => null)) !== BUILD && Date.now() - (Number(localStorage.restarted) || 0) > 60000) {
     localStorage.restarted = Date.now();

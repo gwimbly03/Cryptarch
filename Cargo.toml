@@ -1,12 +1,13 @@
 [package]
 name = "cryptarch"
-version = "0.12.5"
+version = "0.13.1"
 edition = "2021"
 description = "A fast, native, unofficial desktop client for Bitwarden-compatible vaults"
 build = "build.rs"
 default-run = "cryptarch"
 
 [dependencies]
+bitwarden-crypto = "=4.0.0"
 # UI
 eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 arboard = { version = "3", default-features = false }
@@ -29,6 +30,8 @@ ssh-key = { version = "0.6", default-features = false, features = ["std", "ed255
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 # Browser link
 psl = "2"
+idna = "1"
+strsim = "0.11"
 regex = "1"
 # Data
 serde = { version = "1", features = ["derive"] }

@@ -6,6 +6,7 @@ use zeroize::Zeroizing;
 
 enum Msg {
     Copy(Zeroizing<String>, Option<Duration>),
+    Clear,
     Quit,
 }
 
@@ -19,6 +20,10 @@ impl Clipboard {
         let (tx, rx) = mpsc::channel();
         let join = thread::Builder::new().name("clipboard".into()).spawn(move || run(rx)).ok();
         Clipboard { tx, join }
+    }
+
+    pub fn clear_pending(&self) {
+        let _ = self.tx.send(Msg::Clear);
     }
 
     /// `clear_after` marks the text as secret.
@@ -55,7 +60,6 @@ fn run(rx: mpsc::Receiver<Msg>) {
         }
         match msg {
             Ok(Msg::Copy(text, clear)) => {
-                pending = None;
                 if let Some(c) = cb.as_mut() {
                     let set = c.set();
                     #[cfg(windows)]
@@ -86,7 +90,7 @@ fn run(rx: mpsc::Receiver<Msg>) {
                         let _ = c.clear();
                     }
                 }
-                if !matches!(other, Err(mpsc::RecvTimeoutError::Timeout)) {
+                if !matches!(other, Ok(Msg::Clear) | Err(mpsc::RecvTimeoutError::Timeout)) {
                     return;
                 }
             }

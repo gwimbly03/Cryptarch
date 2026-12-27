@@ -1,10 +1,13 @@
-//! Bitwarden's client-side encryption scheme (user key v1).
+//! Bitwarden's client-side encryption scheme.
 //!
 //! master password --KDF--> master key --HKDF--> stretched key --unwraps--> user key
 //! The user key then unwraps organisation keys, per-item keys and every field.
 
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use bitwarden_crypto::{BitwardenLegacyKeyBytes, CoseKeyBytes, CoseSerializable, CoseSign1Bytes,
+    EncString, KeyDecryptable, KeyEncryptable, OctetStreamBytes, SignedObject, SignedPublicKey,
+    SigningKey, SigningNamespace, SymmetricCryptoKey};
 use hmac::{Hmac, Mac};
 use rand::{rngs::OsRng, RngCore};
 use rsa::{pkcs8::DecodePrivateKey, Oaep, RsaPrivateKey};
@@ -20,7 +23,7 @@ pub enum CryptoError {
     Malformed,
     /// The authentication tag did not match: wrong key or tampered data.
     BadMac,
-    /// An algorithm this client does not implement (for example v2 accounts).
+    /// An algorithm this client does not implement.
     Unsupported,
     /// The server asked for key derivation settings that are unsafe or invalid.
     BadKdf,
@@ -40,19 +43,30 @@ impl std::fmt::Display for CryptoError {
 }
 type Result<T> = std::result::Result<T, CryptoError>;
 
-/// AES-256 key plus HMAC-SHA256 key. Wiped from memory on drop.
+/// Legacy AES/HMAC or an SDK-managed COSE key. Wiped on drop.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SymKey {
+    // The SDK zeroizes its own key on drop.
+    #[zeroize(skip)]
+    modern: Option<Box<SymmetricCryptoKey>>,
     enc: [u8; 32],
     mac: [u8; 32],
 }
 
 impl SymKey {
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
+        if b.len() > 64 {
+            let key = SymmetricCryptoKey::try_from(&BitwardenLegacyKeyBytes::from(b))
+                .map_err(|_| CryptoError::Malformed)?;
+            if !matches!(key, SymmetricCryptoKey::XAes256GcmKey(_) | SymmetricCryptoKey::XChaCha20Poly1305Key(_)) {
+                return Err(CryptoError::Unsupported);
+            }
+            return Ok(Self { modern: Some(Box::new(key)), enc: [0; 32], mac: [0; 32] });
+        }
         if b.len() != 64 {
             return Err(CryptoError::Unsupported);
         }
-        let mut k = SymKey { enc: [0; 32], mac: [0; 32] };
+        let mut k = SymKey { modern: None, enc: [0; 32], mac: [0; 32] };
         k.enc.copy_from_slice(&b[..32]);
         k.mac.copy_from_slice(&b[32..]);
         Ok(k)
@@ -65,6 +79,9 @@ impl SymKey {
     }
 
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        if let Some(key) = &self.modern {
+            return Zeroizing::new(key.to_encoded().as_ref().to_vec());
+        }
         Zeroizing::new([self.enc, self.mac].concat())
     }
 
@@ -75,14 +92,72 @@ impl SymKey {
         Self::from_bytes(&*b).expect("64 bytes")
     }
 
-    /// Encrypt to a type 2 string: `2.iv|ciphertext|mac`.
+    pub(crate) fn sdk_key(&self) -> Result<SymmetricCryptoKey> {
+        if let Some(key) = self.modern.as_deref() { return Ok(key.clone()); }
+        SymmetricCryptoKey::try_from(&BitwardenLegacyKeyBytes::from(self.to_bytes().as_slice()))
+            .map_err(|_| CryptoError::Malformed)
+    }
+
+    pub fn is_modern(&self) -> bool {
+        self.modern.is_some()
+    }
+
+    pub fn wrap_key(&self, other: &Self) -> String {
+        let bytes = other.to_bytes();
+        if let Some(key) = self.modern.as_deref() {
+            return (&BitwardenLegacyKeyBytes::from(bytes.as_slice())).encrypt_with_key(key)
+                .expect("supported wrapping key").to_string();
+        }
+        self.encrypt(&bytes)
+    }
+
+    pub fn verify_account(&self, account: &serde_json::Value) -> Result<(RsaPrivateKey, u64)> {
+        use crate::model::{get, text};
+        if !matches!(self.modern.as_deref(), Some(SymmetricCryptoKey::XAes256GcmKey(_))) {
+            return Err(CryptoError::Unsupported);
+        }
+        let pair = get(account, "publicKeyEncryptionKeyPair");
+        let signing = get(account, "signatureKeyPair");
+        let bytes = self.decrypt(text(signing, "wrappedSigningKey").ok_or(CryptoError::Malformed)?)?;
+        let verifier = SigningKey::from_cose(&CoseKeyBytes::from(bytes.as_slice()))
+            .map_err(|_| CryptoError::Malformed)?.to_verifying_key();
+        let public = text(pair, "signedPublicKey").ok_or(CryptoError::Malformed)?
+            .parse::<SignedPublicKey>().map_err(|_| CryptoError::Malformed)?
+            .verify_and_unwrap(&verifier).map_err(|_| CryptoError::BadMac)?;
+        let state = text(get(account, "securityState"), "securityState").ok_or(CryptoError::Malformed)?;
+        #[derive(Deserialize)]
+        struct State { version: u64 }
+        let state: State = SignedObject::from_cose(&CoseSign1Bytes::from(B64.decode(state).map_err(|_| CryptoError::Malformed)?))
+            .map_err(|_| CryptoError::Malformed)?
+            .verify_and_unwrap(&verifier, &SigningNamespace::SecurityState).map_err(|_| CryptoError::BadMac)?;
+        if !(1..=2).contains(&state.version) { return Err(CryptoError::Unsupported); }
+        let private = parse_private_key(&self.decrypt(text(pair, "wrappedPrivateKey").ok_or(CryptoError::Malformed)?)?)?;
+        use rsa::pkcs8::EncodePublicKey;
+        let derived = private.to_public_key().to_public_key_der().map_err(|_| CryptoError::Malformed)?;
+        if derived.as_bytes() != public.to_der().map_err(|_| CryptoError::Malformed)?.as_ref() {
+            return Err(CryptoError::BadMac);
+        }
+        Ok((private, state.version))
+    }
+
     pub fn encrypt(&self, plain: &[u8]) -> String {
+        if let Some(key) = self.modern.as_deref() {
+            let value: EncString = match std::str::from_utf8(plain) {
+                Ok(text) => text.encrypt_with_key(key),
+                Err(_) => (&OctetStreamBytes::from(plain)).encrypt_with_key(key),
+            }.expect("supported encryption key");
+            return value.to_string();
+        }
         let (iv, ct, tag) = self.seal(plain);
         format!("2.{}|{}|{}", B64.encode(iv), B64.encode(ct), B64.encode(tag))
     }
 
     /// Encrypt to the binary form used for files: type, iv, mac, ciphertext.
     pub fn encrypt_bytes(&self, plain: &[u8]) -> Vec<u8> {
+        if let Some(key) = self.modern.as_deref() {
+            return (&OctetStreamBytes::from(plain)).encrypt_with_key(key)
+                .expect("supported file key").to_buffer().expect("valid ciphertext");
+        }
         let (iv, ct, tag) = self.seal(plain);
         [&[2u8][..], &iv, &tag, &ct].concat()
     }
@@ -99,6 +174,10 @@ impl SymKey {
 
     /// The reverse of `encrypt_bytes`.
     pub fn decrypt_bytes(&self, b: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        if let Some(key) = self.modern.as_deref() {
+            let value = EncString::from_buffer(b).map_err(|_| CryptoError::Malformed)?;
+            return value.decrypt_with_key(key).map(Zeroizing::new).map_err(|_| CryptoError::BadMac);
+        }
         if b.first() != Some(&2) {
             return Err(CryptoError::Unsupported);
         }
@@ -109,6 +188,10 @@ impl SymKey {
     }
 
     pub fn decrypt(&self, s: &str) -> Result<Zeroizing<Vec<u8>>> {
+        if let Some(key) = self.modern.as_deref() {
+            let value = EncString::parse_strict(s).map_err(|_| CryptoError::Malformed)?;
+            return value.decrypt_with_key(key).map(Zeroizing::new).map_err(|_| CryptoError::BadMac);
+        }
         let (ty, body) = s.split_once('.').ok_or(CryptoError::Malformed)?;
         if ty != "2" {
             return Err(CryptoError::Unsupported);
@@ -206,7 +289,7 @@ impl MasterKey {
 
     pub fn stretch(&self) -> SymKey {
         let hk = hkdf::Hkdf::<Sha256>::from_prk(&self.0).expect("32-byte prk");
-        let mut k = SymKey { enc: [0; 32], mac: [0; 32] };
+        let mut k = SymKey { modern: None, enc: [0; 32], mac: [0; 32] };
         hk.expand(b"enc", &mut k.enc).expect("valid length");
         hk.expand(b"mac", &mut k.mac).expect("valid length");
         k
@@ -237,6 +320,42 @@ pub fn uri_checksum(uri: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sdk_account() {
+        use bitwarden_crypto::{PrivateKey, PublicKeyEncryptionAlgorithm, SignatureAlgorithm, SignedPublicKeyMessage};
+        let raw = SymmetricCryptoKey::make(bitwarden_crypto::SymmetricKeyAlgorithm::XAes256Gcm);
+        let key = SymKey::from_bytes(raw.to_encoded().as_ref()).unwrap();
+        let private = PrivateKey::make(PublicKeyEncryptionAlgorithm::RsaOaepSha1);
+        let signing = SigningKey::make(SignatureAlgorithm::default_algorithm());
+        let public = SignedPublicKeyMessage::from_public_key(&private.to_public_key()).unwrap().sign(&signing).unwrap();
+        let state = signing.sign(&serde_json::json!({"version": 2}), &SigningNamespace::SecurityState).unwrap();
+        let mut data = serde_json::json!({
+            "publicKeyEncryptionKeyPair": {
+                "wrappedPrivateKey": (&private.to_der().unwrap()).encrypt_with_key(&raw).unwrap().to_string(),
+                "signedPublicKey": String::from(public)
+            },
+            "signatureKeyPair": {"wrappedSigningKey": (&signing.to_cose()).encrypt_with_key(&raw).unwrap().to_string()},
+            "securityState": {"securityState": B64.encode(state.to_cose().as_ref())}
+        });
+        key.verify_account(&data).unwrap();
+        data["securityState"]["securityState"] = data["publicKeyEncryptionKeyPair"]["signedPublicKey"].clone();
+        assert!(key.verify_account(&data).is_err());
+    }
+
+    #[test]
+    fn v2_roundtrip() {
+        let raw = SymmetricCryptoKey::make(bitwarden_crypto::SymmetricKeyAlgorithm::XAes256Gcm);
+        let master = SymKey::generate();
+        let key = master.unwrap_key(&master.encrypt(raw.to_encoded().as_ref())).unwrap();
+        let text = key.encrypt(b"website");
+        assert!(text.starts_with("7."));
+        assert_eq!(&**key.decrypt_str(&text).unwrap(), "website");
+        let item = SymKey::generate();
+        assert_eq!(key.unwrap_key(&key.wrap_key(&item)).unwrap().to_bytes(), item.to_bytes());
+        assert_eq!(&**key.decrypt_bytes(&key.encrypt_bytes(b"file")).unwrap(), b"file");
+        assert!(key.decrypt(&master.encrypt(b"website")).is_err());
+    }
+
     use super::*;
 
     fn hex(b: &[u8]) -> String {

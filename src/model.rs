@@ -236,7 +236,7 @@ fn clear(k: &SymKey, v: &Value) -> Value {
         }).collect()),
         Value::Array(a) => a.iter().map(|x| clear(k, x)).collect(),
         // Dates and such aren't encrypted; what can't be decrypted is left out.
-        Value::String(s) if s.as_bytes().get(1) == Some(&b'.') && s.contains('|') => k.decrypt_str(s).map_or(Value::Null, |p| Value::String(p.to_string())),
+        Value::String(s) if s.starts_with("7.") || (s.as_bytes().get(1) == Some(&b'.') && s.contains('|')) => k.decrypt_str(s).map_or(Value::Null, |p| Value::String(p.to_string())),
         other => other.clone(),
     }
 }
@@ -278,7 +278,7 @@ impl Item {
         }).collect()
     }
 
-    pub fn from_raw(raw: Value, keys: &Keys) -> Option<Item> {
+    pub fn from_raw(mut raw: Value, keys: &Keys) -> Option<Item> {
         let id = text(&raw, "id")?.to_owned();
         let kind = match get(&raw, "type").as_i64() {
             Some(1) => Kind::Login,
@@ -298,6 +298,9 @@ impl Item {
                 Some(wrapped) => k.unwrap_key(wrapped)?,
                 None => k.clone(),
             };
+            if !get(&raw, "data").is_null() {
+                crate::blob::open(&mut raw, &k)?;
+            }
             let name = k.decrypt_str(text(&raw, "name").ok_or(CryptoError::Unsupported)?)?;
             Ok((k, name.to_string()))
         });
@@ -607,6 +610,10 @@ pub fn to_request(draft: &Draft, original: Option<&Item>, keys: &Keys, user_id: 
             None => &keys.user,
         },
     };
+    // New personal items keep their own key across user-key rotations.
+    let wrapping = key;
+    let fresh = (original.is_none() && wrapping.is_modern()).then(SymKey::generate);
+    let key = fresh.as_ref().unwrap_or(wrapping);
     let kind = original.map_or(draft.kind, |o| o.kind);
     let enc = |s: &str| if s.is_empty() { Value::Null } else { Value::String(key.encrypt(s.as_bytes())) };
     let mut req = json!({
@@ -616,6 +623,9 @@ pub fn to_request(draft: &Draft, original: Option<&Item>, keys: &Keys, user_id: 
         "name": key.encrypt(draft.name.as_bytes()),
         "notes": enc(&draft.notes),
     });
+    if let Some(item_key) = fresh.as_ref() {
+        req["key"] = json!(wrapping.wrap_key(item_key));
+    }
     let blank = json!({});
     let raw = original.map_or(&blank, |o| &*o.raw);
     if original.is_some() {
@@ -727,7 +737,7 @@ pub fn give(mut req: Value, item: &Item, org_id: &str, org: &SymKey) -> Result<V
     }
     if text(&item.raw, "key").is_some() {
         // The item has a key of its own, which everything in it uses. Only that is passed on.
-        req["key"] = json!(org.encrypt(&key.to_bytes()));
+        req["key"] = json!(org.wrap_key(key));
     } else {
         rekey(&mut req, key, org).ok_or("Not moved. Part of this item can't be read, and would be lost.")?;
         if !files.is_empty() {
@@ -746,11 +756,11 @@ pub fn give(mut req: Value, item: &Item, org_id: &str, org: &SymKey) -> Result<V
 }
 
 /// Encrypt everything encrypted in `v` again, with another key.
-fn rekey(v: &mut Value, from: &SymKey, to: &SymKey) -> Option<()> {
+pub(crate) fn rekey(v: &mut Value, from: &SymKey, to: &SymKey) -> Option<()> {
     match v {
         Value::Object(m) => m.values_mut().try_for_each(|x| rekey(x, from, to)),
         Value::Array(a) => a.iter_mut().try_for_each(|x| rekey(x, from, to)),
-        Value::String(s) if s.as_bytes().get(1) == Some(&b'.') && s.contains('|') => {
+        Value::String(s) if s.starts_with("7.") || (s.as_bytes().get(1) == Some(&b'.') && s.contains('|')) => {
             *s = to.encrypt(&from.decrypt(s).ok()?);
             Some(())
         }
@@ -767,6 +777,28 @@ fn map_remove(v: &mut Value, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v2_login_preserves_websites_and_refuses_invalid_blobs() {
+        use bitwarden_crypto::{SymmetricCryptoKey, SymmetricKeyAlgorithm};
+        let raw = SymmetricCryptoKey::make(SymmetricKeyAlgorithm::XAes256Gcm);
+        let user = SymKey::from_bytes(raw.to_encoded().as_ref()).unwrap();
+        let keys = Keys { user, orgs: Default::default() };
+        let draft = Draft {
+            name: "Mail".into(), username: "user".into(), kind: Kind::Login,
+            uris: vec!["https://a.example".into(), "https://b.example".into()],
+            ..Default::default()
+        };
+        let mut req = to_request(&draft, None, &keys, "user").unwrap();
+        req["id"] = json!("a");
+        assert!(req["key"].as_str().unwrap().starts_with("7."));
+        let item = Item::from_raw(req.clone(), &keys).unwrap();
+        assert_eq!(item.draft().uris, draft.uris);
+        assert_eq!(item.subtitle, "user");
+        req["data"] = json!("opaque");
+        let blocked = Item::from_raw(req, &keys).unwrap();
+        assert!(to_request(&draft, Some(&blocked), &keys, "user").is_none());
+    }
 
     #[test]
     fn edit_keeps_what_it_does_not_show() {

@@ -2,6 +2,7 @@ pub mod agent;
 pub mod api;
 pub mod attach;
 pub mod backup;
+mod blob;
 pub mod bridge;
 pub mod clip;
 pub mod crypto;

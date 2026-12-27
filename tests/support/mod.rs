@@ -21,6 +21,7 @@ pub struct Mock {
     pub ciphers: Mutex<BTreeMap<String, Value>>,
     pub folders: Mutex<Vec<Value>>,
     pub private: String,
+    pub account_keys: Value,
     pub orgs: Vec<Value>,
     pub collections: Mutex<Vec<Value>>,
     /// Leave out who can use a shared folder, as for members who may not know.
@@ -46,9 +47,15 @@ pub fn kdf() -> Kdf {
 
 impl Mock {
     pub async fn start(port: u16, two_factor: Option<&str>, hub_enabled: bool) -> Arc<Mock> {
+        Self::start_with_keys(port, two_factor, hub_enabled, false).await
+    }
+
+    pub async fn start_with_keys(port: u16, two_factor: Option<&str>, hub_enabled: bool, v2: bool) -> Arc<Mock> {
         let l = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let mk = MasterKey::derive(PASSWORD, &kdf()).unwrap();
-        let user = SymKey::generate();
+        use bitwarden_crypto::{CoseSerializable, KeyEncryptable, SigningNamespace, SigningKey, SignatureAlgorithm, SymmetricCryptoKey, SymmetricKeyAlgorithm, SignedPublicKeyMessage};
+        let raw = SymmetricCryptoKey::make(SymmetricKeyAlgorithm::XAes256Gcm);
+        let user = if v2 { SymKey::from_bytes(raw.to_encoded().as_ref()).unwrap() } else { SymKey::generate() };
         // An organization, with its key wrapped by the user's RSA key.
         use rsa::pkcs8::EncodePrivateKey;
         use base64::Engine;
@@ -60,7 +67,23 @@ impl Mock {
         let collection = |id: &str, n: &str| json!({"id": id, "organizationId": "o1", "name": org_key.encrypt(n.as_bytes()), "externalId": format!("ext-{id}"),
             "readOnly": false, "hidePasswords": false, "manage": id != "c4", "groups": [access("g1", false)], "users": [access("m-sam", true), access("m-ana", false)]});
         let folder = |id: &str, n: &str| json!({"id": id, "name": user.encrypt(n.as_bytes())});
+        let account_keys = if v2 {
+            let der = bitwarden_crypto::Pkcs8PrivateKeyBytes::from(pair.to_pkcs8_der().unwrap().as_bytes());
+            let private = bitwarden_crypto::PrivateKey::from_der(&der).unwrap();
+            let signing = SigningKey::make(SignatureAlgorithm::default_algorithm());
+            let public = SignedPublicKeyMessage::from_public_key(&private.to_public_key()).unwrap().sign(&signing).unwrap();
+            let state = signing.sign(&json!({"version": 2}), &SigningNamespace::SecurityState).unwrap();
+            json!({
+                "publicKeyEncryptionKeyPair": {
+                    "wrappedPrivateKey": (&der).encrypt_with_key(&raw).unwrap().to_string(),
+                    "signedPublicKey": String::from(public)
+                },
+                "signatureKeyPair": {"wrappedSigningKey": (&signing.to_cose()).encrypt_with_key(&raw).unwrap().to_string()},
+                "securityState": {"securityState": base64::engine::general_purpose::STANDARD.encode(state.to_cose().as_ref())}
+            })
+        } else { Value::Null };
         let m = Arc::new(Mock {
+            account_keys,
             wrapped: mk.stretch().encrypt(&user.to_bytes()),
             hash: mk.auth_hash(PASSWORD).to_string(),
             two_factor: two_factor.map(Into::into),
@@ -288,7 +311,7 @@ fn route(m: &Mock, method: &str, path: &str, head: &str, body: &str) -> (u16, Va
     let stored = id.as_ref().and_then(|i| m.ciphers.lock().unwrap().get(i).cloned());
     match (method, path) {
         ("GET", p) if p.starts_with("/api/sync") => (200, json!({
-            "profile": {"id": "u1", "email": EMAIL, "privateKey": m.private, "organizations": m.orgs},
+            "profile": {"id": "u1", "email": EMAIL, "privateKey": m.private, "accountKeys": m.account_keys, "organizations": m.orgs},
             "folders": *m.folders.lock().unwrap(), "collections": m.collections.lock().unwrap().iter().map(plain).collect::<Vec<_>>(), "sends": *m.sends.lock().unwrap(), "ciphers": m.ciphers.lock().unwrap().values().collect::<Vec<_>>(),
         })),
         ("POST", "/api/sends" | "/api/sends/file/v2") => {

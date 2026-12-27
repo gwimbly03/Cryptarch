@@ -10,6 +10,33 @@ const PROTECTED: &str = "This item asks for your master password. Open it in Cry
 
 type Reply = oneshot::Sender<Value>;
 
+/// Candidate duplicates share a login name and at least one exact host.
+/// Group membership never authorizes a merge or a fill.
+fn duplicate_logins(items: &HashMap<String, Item>) -> HashMap<String, String> {
+    let mut groups: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for i in items.values().filter(|i| i.kind == Kind::Login && !i.trashed && !i.archived && i.can_view && !i.reprompt && i.broken.is_none()) {
+        let mut seen = HashSet::new();
+        for (url, rule) in &i.sites {
+            if matches!(rule, Some(4 | 5)) { continue }
+            let url = if url.contains("://") { url.clone() } else { format!("https://{url}") };
+            if let Ok(u) = reqwest::Url::parse(&url) {
+                if let Some(host) = u.host_str().filter(|h| seen.insert(h.to_string())) {
+                    groups.entry((host.to_owned(), i.subtitle.trim().to_lowercase())).or_default().push(i.id.clone());
+                }
+            }
+        }
+    }
+    let mut found = HashMap::new();
+    for ((host, user), ids) in groups.into_iter().filter(|(_, ids)| ids.len() > 1) {
+        let label = format!("{host} · {user}");
+        for id in ids {
+            let group = found.entry(id).or_insert_with(|| label.clone());
+            if *group > label { *group = label.clone() }
+        }
+    }
+    found
+}
+
 fn ready() -> Value {
     json!({ "state": "ready" })
 }
@@ -82,6 +109,9 @@ impl Engine {
             }
             return json!({ "state": "unpaired", "code": code });
         }
+        if r.account.is_some() && r.account != self.at {
+            return refuse("The active account changed. Reopen the vault.");
+        }
         if r.by_hand {
             self.activity.store(unix_now(), Ordering::Relaxed);
         }
@@ -91,6 +121,7 @@ impl Engine {
         let mut here: Vec<&Item> = s.items.values().filter(|i| fits(i)).collect();
         here.sort_by(|a, b| (!a.favorite, &a.sort, &a.id).cmp(&(!b.favorite, &b.sort, &b.id)));
         let item = s.items.get(&r.item);
+        let resembles = |i: &Item| crate::bridge::lookalike(&i.sites, page.as_ref()?);
 
         match r.cmd.as_str() {
             "status" => json!({ "state": "ready", "account": self.at, "accounts": self.accounts_for_browser(), "theme": crate::palette::for_browser(&self.settings.theme), "version": s.version, "here": here.len(), "live": s.live }),
@@ -103,6 +134,8 @@ impl Engine {
             // site unless the user confirmed otherwise in the extension's window.
             "fill" => match item.filter(|i| fits(i) || (r.by_hand && r.anyway && i.kind == Kind::Login && i.can_view)) {
                 Some(i) if i.reprompt => refuse(PROTECTED),
+                Some(i) if !(r.by_hand && r.anyway) && resembles(i).is_some() =>
+                    json!({ "state": "ready", "elsewhere": true, "similar": resembles(i), "error": "Possible lookalike. Review the address in Cryptarch." }),
                 Some(i) => {
                     let d = i.open();
                     let want = |f: &str| r.fields.iter().any(|x| x == f);
@@ -122,7 +155,7 @@ impl Engine {
                     }
                     out
                 }
-                None => json!({ "state": "ready", "elsewhere": true, "error": "That login isn't saved for this site." }),
+                None => json!({ "state": "ready", "elsewhere": true, "similar": item.filter(|i| i.kind == Kind::Login).and_then(resembles), "error": "That login isn't saved for this site." }),
             },
             // Is a login the user just typed already saved, changed, or new?
             "check" => {
@@ -133,7 +166,7 @@ impl Engine {
                     // The login is known, but a box like "Account ID" may not be.
                     let extra: Vec<&str> = new_extras(i, &r.extras).iter().map(|e| e.label.as_str()).collect();
                     if extra.is_empty() || !i.can_edit || i.reprompt {
-                        return known;
+                        return json!({ "state": "ready", "found": "known", "item": i.id });
                     }
                     return json!({ "state": "ready", "found": "changed", "item": i.id, "name": i.name, "username": r.username, "extra": extra });
                 }
@@ -167,7 +200,7 @@ impl Engine {
             "shelves" => {
                 let count = |f: &dyn Fn(&Item) -> bool| s.items.values().filter(|i| f(i)).count();
                 let shelves: Vec<Value> = [("favorites", "Favorites"), ("login", "Logins"), ("card", "Cards"), ("identity", "Identities"), ("note", "Secure notes"),
-                    ("ssh", "SSH keys"), ("health", "Password health"), ("archive", "Archive"), ("trash", "Trash")].iter()
+                    ("ssh", "SSH keys"), ("health", "Vault health"), ("archive", "Archive"), ("trash", "Trash")].iter()
                     .map(|(id, name)| json!({ "id": id, "name": name, "count": count(&|i| self.on_shelf(i, id)) })).collect();
                 let folders: Vec<Value> = s.tree.iter().map(|f| json!({
                     "id": f.id, "writable": f.writable, "name": f.name, "label": f.label, "depth": f.depth,
@@ -177,9 +210,52 @@ impl Engine {
                 json!({ "state": "ready", "shelves": shelves, "folders": folders, "leaks_checked": s.leaks_checked,
                     "forms": { "card": form(Kind::Card), "identity": form(Kind::Identity) } })
             }
+            "fill_identity" => {
+                let Some(i) = item.filter(|i| self.on_shelf(i, "identity") && i.can_view && i.broken.is_none()) else {
+                    return refuse("This identity is unavailable.");
+                };
+                if i.reprompt { return refuse(PROTECTED) }
+                if !r.by_hand || !page.is_some_and(|u| u.scheme() == "https") {
+                    return refuse("Select an identity on a secure page.");
+                }
+                // Never send government IDs, even if a page asks for them.
+                let fields: Vec<_> = i.special().into_iter().filter(|(key, _)| matches!(key.as_str(),
+                    "firstName" | "middleName" | "lastName" | "email" | "phone" | "company" |
+                    "address1" | "address2" | "address3" | "city" | "state" | "postalCode" | "country")).collect();
+                json!({ "state": "ready", "identity": fields })
+            }
+            "recent_here" | "recover_here" => {
+                let Some(url) = page.filter(|u| u.scheme() == "https" && u.port().is_none()) else {
+                    return refuse("Use Generator history for this page.");
+                };
+                let Some(m) = s.made.iter().find(|m| Some(m.site.as_str()) == url.host_str()) else { return ready() };
+                if r.cmd == "recent_here" {
+                    return json!({ "state": "ready", "recent": m.at, "when": crate::util::when(&m.at, unix_now()) });
+                }
+                if !r.by_hand || m.at != r.item { return refuse("Open the password menu again.") }
+                json!({ "state": "ready", "password": m.password.as_str() })
+            }
+            "fill_card" => {
+                let Some(i) = item.filter(|i| self.on_shelf(i, "card") && i.can_view && i.broken.is_none()) else {
+                    return refuse("This card is unavailable.");
+                };
+                if i.reprompt { return refuse(PROTECTED) }
+                if !r.by_hand || !page.is_some_and(|u| u.scheme() == "https") {
+                    return refuse("Select a card on a secure page.");
+                }
+                json!({ "state": "ready", "card": i.special() })
+            }
             "search" => {
-                let mut on: Vec<&Item> = if r.shelf == "site" { here } else { s.items.values().filter(|i| self.on_shelf(i, &r.shelf)).collect() };
-                if r.shelf == "health" {
+                let similar = if r.shelf == "site" && here.is_empty() && r.query.is_empty() {
+                    s.items.values().filter(|i| self.on_shelf(i, "login") && i.can_view && !i.reprompt).find_map(resembles)
+                } else { None };
+                let duplicates = (r.shelf == "duplicates").then(|| duplicate_logins(&s.items));
+                let mut on: Vec<&Item> = if let Some(groups) = &duplicates {
+                    groups.keys().filter_map(|id| s.items.get(id)).collect()
+                } else if r.shelf == "site" { here } else { s.items.values().filter(|i| self.on_shelf(i, &r.shelf)).collect() };
+                if let Some(groups) = &duplicates {
+                    on.sort_by(|a, b| groups[&a.id].cmp(&groups[&b.id]).then(a.sort.cmp(&b.sort)));
+                } else if r.shelf == "health" {
                     let urgency = |i: &Item| s.health.get(&i.id).map_or(0, Health::urgency);
                     on.sort_by_key(|i| (std::cmp::Reverse(urgency(i)), &i.sort, &i.id));
                 } else if r.shelf != "site" {
@@ -195,7 +271,7 @@ impl Engine {
                     let m = if finder.is_empty() { Marks::default() } else { finder.marks(i, folder(i)) };
                     let mut row = json!({
                         "id": i.id, "name": i.name, "name_at": m.name, "label": m.label, "line": m.line.as_ref().unwrap_or(&i.subtitle), "line_at": m.line_at,
-                        "favorite": i.favorite, "protected": i.reprompt, "login": i.kind == Kind::Login, "here": fits(i),
+                        "duplicate": duplicates.as_ref().and_then(|g| g.get(&i.id)), "revision": i.revision, "editable": i.can_edit && !i.reprompt && !i.trashed && i.broken.is_none(), "favorite": i.favorite, "protected": i.reprompt, "login": i.kind == Kind::Login, "here": fits(i),
                     });
                     if let Some(site) = i.site.as_ref().filter(|_| self.settings.icons) {
                         row["site"] = json!(site);
@@ -206,7 +282,8 @@ impl Engine {
                     }
                     row
                 }).collect();
-                json!({ "state": "ready", "rows": rows, "total": hits.len(), "theme": crate::palette::for_browser(&self.settings.theme) })
+                let summary = (r.shelf == "health").then(|| health::summary(s.health.values()));
+                json!({ "state": "ready", "summary": summary, "similar": similar, "rows": rows, "total": hits.len(), "theme": crate::palette::for_browser(&self.settings.theme) })
             }
             // Icons of the sites these items are for. What isn't here yet is fetched
             // and left out, so the extension asks again.
@@ -265,7 +342,7 @@ impl Engine {
                         None => return refuse("There's nothing to copy."),
                     },
                     f => match f.parse::<usize>().ok().and_then(|n| d.fields.get(n).cloned()) {
-                        Some(f) => (f.label, f.value, f.hidden),
+                        Some(f) => (f.label, f.value, f.hidden || i.kind == Kind::Card),
                         None => return refuse("There's nothing to copy."),
                     },
                 };
@@ -274,6 +351,74 @@ impl Engine {
                 }
                 self.emit(Evt::Copy { what, text, secret });
                 ready()
+            }
+            "merge" => {
+                let eligible = |i: &&Item| self.on_shelf(i, "login") && !i.reprompt && i.can_edit && i.can_view && i.broken.is_none() && i.org.is_none();
+                let (Some(keep), Some(other)) = (item.filter(eligible), s.items.get(&r.name).filter(eligible)) else {
+                    return refuse("Select two editable personal logins.");
+                };
+                if r.items != [keep.revision.clone(), other.revision.clone()] {
+                    return refuse("A login changed. Review the pair again.");
+                }
+                let mut draft = keep.draft();
+                let other_detail = other.open();
+                if keep.id == other.id || keep.sites.is_empty() || keep.sites != other.sites || keep.subtitle != other.subtitle
+                    || draft.password != other_detail.password || draft.totp != other_detail.totp {
+                    return refuse("Website rules, usernames, passwords and one-time codes must match. Review these items separately.");
+                }
+                if other.has_passkeys() || !other.attachments().is_empty() || !other.history().is_empty() || !model::list(&other.raw, "fields").is_empty() {
+                    return refuse("The second item has additional fields, history, files or passkeys. Keep both or review them manually.");
+                }
+                if !other_detail.notes.is_empty() && draft.notes != other_detail.notes {
+                    if !draft.notes.is_empty() { draft.notes.push_str("\n\n"); }
+                    draft.notes.push_str(&other_detail.notes);
+                }
+                draft.favorite |= other.favorite;
+                draft.custom = None;
+                self.store_for(draft, reply)
+            }
+            "organize" => {
+                let Some(i) = item.filter(|i| i.can_edit && i.can_view && !i.reprompt && !i.trashed && i.broken.is_none()) else {
+                    return refuse("This item cannot be edited here.");
+                };
+                let mut draft = i.draft();
+                draft.custom = None;
+                draft.special.clear();
+                match r.field.as_str() {
+                    "favorite" => draft.favorite = true,
+                    "unfavorite" => draft.favorite = false,
+                    "move" if r.name.is_empty() => draft.folder = None,
+                    "move" if s.tree.iter().any(|f| f.org.is_none() && f.id == r.name) => draft.folder = Some(r.name.clone()),
+                    _ => return refuse("Choose a personal folder."),
+                }
+                self.store_for(draft, reply)
+            }
+            "undo" => {
+                let Some((before, revision, trashed, _)) = s.undo.get(&r.name) else { return refuse("This undo has expired.") };
+                let Some(i) = item.filter(|i| i.can_edit && i.can_view && !i.reprompt && i.broken.is_none()) else { return refuse("This item is no longer editable.") };
+                // Trash may return no body. A sync can bring in the server's
+                // deletion revision before Undo. Restore only changes trash
+                // state, while rewriting any fields requires an exact version.
+                if model::text(before, "id") != Some(&i.id) || i.trashed != *trashed || (!i.trashed && i.revision != *revision) {
+                    return refuse("This item has changed since then.");
+                }
+                if i.trashed {
+                    return self.browser_trash(i, false, reply);
+                }
+                let Some(old) = Item::from_raw((**before).clone(), &s.keys) else { return refuse("Cannot read the previous version.") };
+                if old.broken.is_some() || old.org != i.org || old.collections != i.collections || old.trashed || old.reprompt
+                    || model::get(&old.raw, "key") != model::get(&i.raw, "key") {
+                    return refuse("This change cannot be undone safely.");
+                }
+                match self.prepare_previous(&old.draft(), None, Some(&old)) {
+                    Err(e) => refuse(&e),
+                    Ok(call) => {
+                        if let Some(tx) = reply.take() {
+                            self.spawn(async move { Done::Stored(tx, None, call.await) });
+                        }
+                        Value::Null
+                    }
+                }
             }
             "edit" => {
                 let Some(e) = &r.draft else { return refuse("Nothing to save.") };
@@ -306,10 +451,13 @@ impl Engine {
                 if i.reprompt || !i.can_edit {
                     return refuse(if i.reprompt { PROTECTED } else { "You don't have permission to change this item." });
                 }
-                if r.cmd == "trash" { self.trash(r.item.clone()) } else { self.restore(r.item.clone()) }
-                ready()
+                if r.field == "merged" && i.revision != r.query {
+                    return refuse("The second login changed. Both logins have been kept.");
+                }
+                self.browser_trash(i, r.cmd == "trash", reply)
             }
             "generate" | "generate_here" => {
+                let mut recipe = self.settings.recipe.clone();
                 if let Some(new) = r.recipe.clone() {
                     // Keep numbers from the browser within what the app offers.
                     let mut new = new;
@@ -317,11 +465,13 @@ impl Engine {
                     new.words = new.words.clamp(3, 10);
                     new.parts = new.parts.clamp(2, 6);
                     new.separator = new.separator.chars().take(3).collect();
-                    self.settings.recipe = new.clone();
-                    let _ = self.store.save_settings(&self.settings);
-                    self.emit(Evt::Recipe(new));
+                    recipe = new.clone();
+                    if r.cmd == "generate" && r.field != "site" {
+                        self.settings.recipe = new.clone();
+                        let _ = self.store.save_settings(&self.settings);
+                        self.emit(Evt::Recipe(new));
+                    }
                 }
-                let recipe = &self.settings.recipe;
                 let made = recipe.make();
                 let out = json!({ "state": "ready", "password": made.as_str(), "bits": recipe.bits().round(), "recipe": recipe });
                 if let Some(s) = &mut self.session {
@@ -329,7 +479,7 @@ impl Engine {
                 }
                 // Put straight into a page, where it could get lost.
                 if r.cmd == "generate_here" {
-                    let site = reqwest::Url::parse(&r.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+                    let site = reqwest::Url::parse(&r.url).ok().map(|u| if u.scheme() == "https" && u.port().is_none() { u.host_str().unwrap_or_default().to_owned() } else { u.origin().ascii_serialization() }).unwrap_or_default();
                     self.note_made(&made, &site);
                 }
                 out
@@ -451,13 +601,33 @@ impl Engine {
         }
     }
 
+    fn browser_trash(&self, i: &Item, trash: bool, reply: &mut Option<Reply>) -> Value {
+        if trash == i.trashed { return refuse("This item has already changed.") }
+        let Some(s) = &self.session else { return refuse("Unlock first.") };
+        let (api, raw, id) = (s.api.clone(), i.raw.clone(), i.id.clone());
+        if let Some(tx) = reply.take() {
+            self.spawn(async move {
+                let action = if trash { "delete" } else { "restore" };
+                let result = api.call(Method::PUT, &format!("/ciphers/{id}/{action}"), None).await.map(|v| {
+                    if !trash { return v }
+                    let mut deleted = (*raw).clone();
+                    deleted["deletedDate"] = json!("now");
+                    deleted
+                });
+                Done::Stored(tx, trash.then_some(raw), result)
+            });
+        }
+        Value::Null
+    }
+
     /// Save a draft and answer once the server has.
     fn store_for(&self, draft: Draft, reply: &mut Option<Reply>) -> Value {
         match self.prepare_save(&draft) {
             Err(e) => refuse(&e),
             Ok(call) => {
                 if let Some(reply) = reply.take() {
-                    self.spawn(async move { Done::Stored(reply, call.await) });
+                    let before = self.session.as_ref().and_then(|s| s.items.get(draft.id.as_ref()?)).map(|i| i.raw.clone());
+                    self.spawn(async move { Done::Stored(reply, before, call.await) });
                 }
                 Value::Null
             }

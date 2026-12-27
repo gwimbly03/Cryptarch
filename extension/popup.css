@@ -200,3 +200,26 @@ body:has(#foot:not(:empty)) #toast { bottom: 132px; }
 body[data-form]:has(#foot:not(:empty)) #toast { bottom: 74px; }
 .pairs { display: grid; grid-template-columns: 1fr 1fr; column-gap: 10px; } .pairs .full { grid-column: 1 / -1; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+.inspection { background: var(--panel); padding: 14px; border-radius: 14px; margin-bottom: 12px; overflow-wrap: anywhere; }
+.inspection strong { display: block; margin: 3px 0 10px; }
+.inspection .wide { margin-bottom: 8px; white-space: normal; }
+.diagnosis { display: grid; grid-template-columns: 2fr 3fr; gap: 12px; align-items: baseline; padding: 9px 0; border-top: 1px solid var(--line); }
+.diagnosis small { text-align: right; }
+#menu { max-height: 510px; overflow-y: auto; }
+#menu .site-mode { display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); }
+.site-mode strong { overflow-wrap: anywhere; }
+.health-counts { display: grid; grid-template-columns: repeat(5, 1fr); text-align: center; gap: 3px; }
+.health-counts strong { font-size: 20px; margin-bottom: 0; }
+.health-counts small { font-size: 11px; }
+.attention, .lookalike strong { color: var(--alert); }
+.lookalike { border: 1px solid var(--alert); border-radius: 12px; overflow-wrap: anywhere; padding: 14px; margin-bottom: 16px; }
+.lookalike p { margin: 6px 0 0; }
+.stack { display: grid; gap: 10px; }
+.stack strong { margin: 0; }
+.stack button { white-space: normal; }
+.checkline { display: flex; gap: 8px; justify-content: space-between; align-items: center; margin: 8px 2px; overflow-wrap: anywhere; }
+.row input[type=checkbox] { appearance: auto; width: 17px; height: 17px; flex: none; accent-color: var(--spark); }
+.row input[type=checkbox]::after { content: none; }
+.site-recipe { margin: 12px 2px; overflow-wrap: anywhere; }
+output[draggable=true] { cursor: grab; }

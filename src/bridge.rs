@@ -31,6 +31,7 @@ pub const MAX_MESSAGE: usize = 1024 * 1024 - 1;
 #[serde(default)]
 pub struct Request {
     pub cmd: String,
+    pub account: Option<String>,
     pub token: String,
     pub url: String,
     pub item: String,
@@ -245,6 +246,42 @@ fn base(host: &str) -> &str {
     }
 }
 
+/// A warning heuristic only. A resemblance must never authorize a fill.
+fn visual_label(label: &str) -> String {
+    let (text, _) = idna::domain_to_unicode(label);
+    text.chars().map(|c| match c {
+        '0' | 'о' | 'ο' => 'o', '1' | 'і' | 'ι' | 'l' => 'i',
+        'а' | 'α' => 'a', 'е' | 'ε' => 'e', 'с' => 'c', 'х' | 'χ' => 'x',
+        'р' | 'ρ' => 'p', 'у' => 'y', 'ѕ' | '5' => 's', 'ν' => 'v',
+        _ => c,
+    }).collect::<String>().replace("rn", "m")
+}
+
+pub fn lookalike(sites: &[(String, Option<i64>)], page: &Url) -> Option<String> {
+    let host = page.host_str()?.trim_end_matches('.');
+    if local(host) || host.parse::<std::net::IpAddr>().is_ok() || host.starts_with('[') { return None }
+    let domain = base(host);
+    let (label, _) = domain.split_once('.')?;
+    let mut similar = None;
+    for (site, rule) in sites {
+        if matches!(rule, Some(4 | 5)) { continue }
+        let full = if site.contains("://") { site.clone() } else { format!("https://{site}") };
+        let Ok(url) = Url::parse(&full) else { continue };
+        let Some(saved) = url.host_str() else { continue };
+        let want = base(saved.trim_end_matches('.'));
+        if domain == want { return None }
+        let Some((brand, _)) = want.split_once('.') else { continue };
+        let bait = host.starts_with(&format!("{want}.")) || host.contains(&format!(".{want}."));
+        if !bait && (brand.len() < 4 || brand.len().abs_diff(label.len()) > 2 && !brand.starts_with("xn--") && !label.starts_with("xn--")) { continue }
+        let a = visual_label(brand);
+        let b = visual_label(label);
+        if bait || a == b || (a.len() >= 5 && strsim::osa_distance(&a, &b) == 1) {
+            similar = Some(want.to_owned());
+        }
+    }
+    similar
+}
+
 /// Browsers keep the path they were given. Give them the new one when the program
 /// there is gone, as after moving the folder, or is the separate one that versions
 /// up to 0.10.0 came with. Does nothing unless they were set up before.
@@ -368,6 +405,19 @@ mod tests {
         let key = base64::engine::general_purpose::STANDARD.decode(m["key"].as_str().unwrap()).unwrap();
         let id: String = Sha256::digest(key)[..16].iter().flat_map(|b| [b >> 4, b & 15]).map(|n| (b'a' + n) as char).collect();
         assert_eq!(id, EXTENSION_ID);
+    }
+
+    #[test]
+    fn flags_lookalikes_without_authorizing_them() {
+        let sites = vec![("https://login.example.com".to_string(), None)];
+        for host in ["examp1e.com", "exampel.com", "example.net", "example.com.evil.org", "еxаmple.com"] {
+            let url = Url::parse(&format!("https://{host}")).unwrap();
+            assert_eq!(lookalike(&sites, &url).as_deref(), Some("example.com"), "{host}");
+            assert!(!matches(&sites[0].0, None, &url));
+        }
+        for host in ["shop.example.com", "other.org", "localhost"] {
+            assert!(lookalike(&sites, &Url::parse(&format!("https://{host}")).unwrap()).is_none());
+        }
     }
 
     #[test]

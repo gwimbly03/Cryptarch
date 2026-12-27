@@ -74,7 +74,7 @@ fn seal(item: &Item, path: &Path) -> Result<(String, String, Vec<u8>), String> {
     }
     let data = Zeroizing::new(std::fs::read(path).map_err(|_| format!("Can't read {name}."))?);
     let key = SymKey::generate();
-    Ok((vault.encrypt(name.as_bytes()), vault.encrypt(&key.to_bytes()), key.encrypt_bytes(&data)))
+    Ok((vault.encrypt(name.as_bytes()), vault.wrap_key(&key), key.encrypt_bytes(&data)))
 }
 
 /// "1.4 MB", for people.

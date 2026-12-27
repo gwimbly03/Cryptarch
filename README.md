@@ -209,6 +209,14 @@ for that folder. The **+** in the extension does the same.
 
 ## Browser extension
 
+In **More**, choose **Make Cryptarch the default password manager** to turn off
+the browser’s built-in password save prompts for this profile. Allow the requested
+privacy permission. Uncheck it to restore the browser’s preference. Existing
+passwords stay in the browser. Automatic filling has its own switch.
+
+Hover over a login to copy its username (person icon) or password (key icon).
+When editing a login, use **Add website** for each additional address.
+
 Works in Chrome, Brave, Edge and other Chromium browsers, and in Firefox 140 or newer.
 
 1. In Cryptarch, open **Settings → Connections** and choose **Set up** under Browser extension.
@@ -242,15 +250,77 @@ again, and repeat step 3. After an update, the extension restarts
 itself the first time you open it. Pages that are already open get the new version too.
 
 The extension's window (Alt+Shift+F) can search, show, copy, add, edit, delete and
-fill in anything in the vault, generate passwords and check password health.
+fill in anything in the vault, generate passwords and check vault health.
 It can also unlock Cryptarch and switch accounts, and it
-starts the app in the background when it isn't running. Settings stay in the app.
+starts the app in the background when it isn't running. Site preferences stay in the browser.
 
-On web pages:
+### Organizing a vault in the extension
+
+- Choose **Duplicate logins** in the vault list to find candidates with the same
+  username and host. **Compare** lets you choose which name and folder to keep.
+  Merging personal logins requires identical website rules, usernames, passwords
+  and one-time codes. It combines notes and favorites. It skips merging when
+  the second entry has files, history, passkeys or custom fields. The second
+  entry goes to Trash after the first has been saved.
+- **More → Smart folders** saves a named search inside a chosen list or folder.
+  Results update as the vault changes. Smart folder names and queries live in
+  this browser profile. Removing a smart folder leaves vault items untouched.
+- **More → Select items** lets you move up to 100 editable items to a personal
+  folder, change their favorite status or send them to Trash. Select all applies
+  to displayed results. The extension saves each change separately.
+- **More → Undo last change** reverses the latest supported extension edit,
+  move, deletion, merge or batch while the vault remains unlocked. It stops
+  if a saved version has changed. Earlier versions stay in desktop memory.
+- **More → Extension settings → Remember search and scroll** starts off.
+  Enabling it remembers the current list, search text and scroll position for
+  each vault and site during the browser session. Switching it off removes
+  these positions and queries immediately. Intentionally saved smart folders
+  remain available.
+
+### Filling individual fields
+
+- The lock button on a focused field opens or closes suggestions. The eye
+  button can reveal a password until the field loses focus. Turn off inline
+  buttons in **More → Extension settings**.
+- Right-click an editable field and use Cryptarch to fill a username, password
+  or one-time code. **Remember this field as** assigns a role on that page.
+  Use **Forget this field** to remove the mapping.
+- Drag a matching login's username or password from the extension onto an
+  HTTPS field. Passwords require a masked input. Drag data contains a single-use
+  handle valid for 15 seconds on the originating tab and site.
+- **Generator → Remember settings for this site** stores a separate password
+  recipe for that origin. Enable it before changing the options. The inline
+  generator uses the same recipe.
+- Under **More → Extension settings**, configure a mailbox with plus addressing
+  or a catch-all domain that already forwards your mail. Then right-click an
+  HTTPS email field and choose **Create email alias**. Plus tags expose the base
+  address. Test delivery with your provider before relying on an alias for
+  account recovery. Cryptarch does not provision or manage a forwarding service.
+- **Extension settings** also lets you forget the preferred login for a site
+  and review, add or remove **Never save** exclusions. These preferences,
+  alias configuration and field mappings are browser-local.
+
+### On web pages
 
 - Click a login box, or press Down in it, to see the logins for that site. Type to
   narrow the list, step through it with Tab, go back with Ctrl+P or Shift+Tab, and press
   Enter to fill in the highlighted login. Down and Up work too. Esc closes the list.
+- On an HTTPS checkout page, click the card number box and choose a saved card.
+  Cryptarch fills the number, cardholder, expiry and security code where available.
+  Check the site before choosing a card.
+- For embedded checkout fields, open **Autofill** in the extension. Check the
+  receiving site and listed fields, then select a card under that site. Each
+  payment provider needs a separate selection. Rescan if the form changes.
+- **Autofill** also explains skipped fields, including read-only inputs,
+  missing identity details and unmatched dropdowns. The scan does not collect
+  field values.
+- Click a contact or address field on an HTTPS form to choose an identity.
+  Other populated fields are preserved. Billing and shipping sections marked
+  by the page are filled separately. Government IDs are excluded.
+- After a failed registration, click the new password field and choose
+  **Reuse last generated password** on the same HTTPS host. For older entries
+  or nonstandard ports, open **Generator → History** or use the recovery button
+  in **Autofill**.
 - A site with one saved login is filled when the page loads. With several, the one
   you picked last is used.
 - Extra boxes, such as an account ID for IAM users, are filled from the login's custom
@@ -262,8 +332,8 @@ On web pages:
 - On forms that make an account or set a password, clicking the password box offers a generated
   one, and nothing is filled in by itself. If it takes a sign-in for one of those, choose
   **Sign in instead**.
-- It never submits a form. Frames from other sites, and insecure pages for logins
-  saved as `https`, are never filled.
+- It never submits a form. Logins and identities stay out of frames from other
+  sites. Logins saved as `https` are never filled on insecure pages.
 - Filling a login on a site it isn't saved for needs a second confirmation.
 
 **Share link** on a login makes a link that works for a day and copies it. The link icon at the
@@ -280,6 +350,14 @@ What the browser can reach:
 - Items that ask for the master password again stay in the app.
 - A page can read whatever is filled into it. If you'd rather choose each time, turn
   off "Fill in logins automatically" under More.
+- **More** also lets you override that setting for the current host and port.
+  **Always fill** enables automatic matching logins. **Ask first** waits for a
+  selection. **Never fill** blocks automatic and manual form fills, including
+  cards and identities. Use **Use global setting** to remove an override.
+  Reload the page to retry automatic filling. Saving has a separate setting.
+- Cryptarch compares domains locally and warns about common spelling changes,
+  similar-looking characters and deceptive subdomains. A warning never counts
+  as a website match. Check the address even when no warning appears.
 
 ## Passkeys
 
@@ -377,7 +455,14 @@ Every login has a **Revisions** button with its earlier passwords and when each 
 replaced. You can show, copy or restore them. Bitwarden keeps the last 5 passwords; it
 doesn't keep earlier usernames, notes or other fields.
 
-## Password health
+## Vault health
+
+Open **Vault health** in the app or the extension to see weak, reused and
+leaked passwords, plus expired items and those expiring in the next 30 days.
+Counts can overlap. Archived and trashed items are excluded. Cards expire at
+the end of their expiry month. For other credentials, add a custom field
+named **Expires** with a date such as `2027-09-30`. Dates use UTC.
+
 
 Weak and reused passwords are found on your computer. **Check for leaks** also asks Have
 I Been Pwned. It sends only the first 5 characters of each password's SHA-1 hash, which
@@ -407,15 +492,23 @@ visible custom fields, in any order. Letters can be skipped: `jsmith` finds
   on Windows and `~/.local/share/Cryptarch` on Linux.
 - Passwords, notes and hidden fields are decrypted only when you open or copy an
   item, so search doesn't look inside them.
-- Copied secrets are kept out of Windows clipboard history and cleared after 30 seconds.
+- Cryptarch clears passwords and all card fields copied with its copy buttons
+  after 30 seconds by default, or sooner on lock. It checks that the clipboard
+  still contains the copied text first. **Never** disables timed clearing.
+  On Windows it requests exclusion from clipboard history.
 - All accounts lock after 15 minutes without input. Both times are in Settings.
 - The code has not had an independent security review.
+
+Cryptarch can open Bitwarden v2 accounts and read and write whole-item
+encrypted blobs for logins, secure notes, cards, identities and SSH keys.
+It verifies the signed account keys and security state on sync. Items with
+unknown envelope versions stay unavailable for editing.
 
 ## Not supported
 
 - Unlocking Cryptarch itself with a passkey, Duo or single sign-on. Authenticator, email and
   YubiKey codes work.
-- Accounts that use Bitwarden's newer "v2" encryption. The app says so at sign-in.
+- Migrating an account to v2 or upgrading its security state.
 - Deleting permanently, importing.
 - Replacing the key in an SSH key item. Add a new one instead.
 
@@ -494,7 +587,7 @@ release from then on. Copies of the app from before that have to be updated by h
 | `src/backup.rs` | Encrypted backups |
 | `src/shared.rs` | Organizations' folders |
 | `src/made.rs` | Generator history |
-| `src/health.rs` | Weak, reused and leaked passwords |
+| `src/health.rs` | Password health and expiration dates |
 | `src/agent.rs` | SSH agent |
 | `flake.nix`, `nix/` | Nix package |
 | `linux/` | Linux installer and menu entry |

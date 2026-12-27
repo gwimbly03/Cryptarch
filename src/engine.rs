@@ -236,6 +236,7 @@ struct Session {
     account: Account,
     keys: Arc<Keys>,
     profile: Value,
+    blob_writes: bool,
     folders: Vec<Value>,
     collections: Vec<Value>,
     tree: Vec<Folder>,
@@ -252,7 +253,7 @@ struct Session {
     live: bool,
     syncing: bool,
     sync_again: bool,
-    collections_changed: u64,
+    metadata_changed: u64,
     revision: Option<Value>,
     last_poll: Instant,
     saved_refresh: Secret,
@@ -269,6 +270,9 @@ struct Session {
     made: Vec<Made>,
     leaks_checked: bool,
     recheck: bool,
+    health_day: u64,
+    // Encrypted pre-edit versions, discarded when this vault locks.
+    undo: HashMap<String, (Arc<Value>, String, bool, u64)>,
     /// SSH keys the user allowed until the vault locks.
     ssh_allowed: HashSet<String>,
     ssh_waiting: HashMap<u64, SshWaiting>,
@@ -309,7 +313,7 @@ enum Done {
     File { item: String, now: Option<Value>, result: Result<String, String> },
     BackedUp(Result<String, String>),
     /// Saved for the browser, which is waiting for the outcome.
-    Stored(oneshot::Sender<Value>, Result<Value, ApiError>),
+    Stored(oneshot::Sender<Value>, Option<Arc<Value>>, Result<Value, ApiError>),
     Shared(Result<Value, String>, Option<oneshot::Sender<Value>>),
     ShareChanged(Result<Value, String>, Option<oneshot::Sender<Value>>),
     Unshared(String, Result<Value, ApiError>),
@@ -792,7 +796,7 @@ impl Engine {
             Done::AddedShared(Ok(v)) => {
                 let Some(s) = &mut self.session else { return };
                 self.seq += 1;
-                s.collections_changed = self.seq;
+                s.metadata_changed = self.seq;
                 let id = model::text(&v, "id").unwrap_or("").to_owned();
                 s.collections.retain(|c| model::text(c, "id") != Some(&id));
                 s.collections.push(v);
@@ -804,7 +808,7 @@ impl Engine {
             Done::SharedFolders { named, gone, result } => {
                 let Some(s) = &mut self.session else { return };
                 self.seq += 1;
-                s.collections_changed = self.seq;
+                s.metadata_changed = self.seq;
                 s.collections.retain(|c| gone.is_none() || model::text(c, "id") != gone.as_deref());
                 for c in &mut s.collections {
                     if let Some((_, name)) = named.iter().find(|n| model::text(c, "id") == Some(&n.0)) {
@@ -847,18 +851,34 @@ impl Engine {
                 self.emit(Evt::File(item, result));
             }
             Done::BackedUp(r) => self.emit(Evt::BackedUp(r)),
-            Done::Stored(reply, Ok(v)) => {
+            Done::Stored(reply, before, Ok(v)) => {
                 let id = model::text(&v, "id").unwrap_or("").to_owned();
                 self.seq += 1;
                 self.upsert(v, self.seq, true);
-                let _ = reply.send(json!({ "state": "ready", "saved": id }));
+                let mut undo = None;
+                if let Some(s) = self.session.as_mut() {
+                    s.undo.retain(|_, (old, _, _, _)| model::text(old, "id") != Some(&id));
+                    if let (Some(old), Some(now)) = (before, s.items.get(&id)) {
+                        if s.undo.len() >= 100 {
+                            if let Some(key) = s.undo.iter().min_by_key(|(_, entry)| entry.3).map(|(key, _)| key.clone()) {
+                                s.undo.remove(&key);
+                            }
+                        }
+                        let token = uuid::Uuid::new_v4().to_string();
+                        s.undo.insert(token.clone(), (old, now.revision.clone(), now.trashed, self.seq));
+                        undo = Some(token);
+                    }
+                }
+                let _ = reply.send(json!({ "state": "ready", "saved": id, "undo": undo }));
             }
-            Done::Stored(reply, Err(e)) => {
+            Done::Stored(reply, _, Err(e)) => {
                 let _ = reply.send(json!({ "state": "ready", "error": format!("Not saved. {e}") }));
             }
             Done::Shared(Ok(v), reply) => {
                 let Some(s) = &mut self.session else { return };
                 let Some(new) = Share::from_raw(&v, &s.keys.user, &s.api.urls.share) else { return };
+                self.seq += 1;
+                s.metadata_changed = self.seq;
                 s.sends.push(v);
                 s.dirty = true;
                 s.version += 1;
@@ -877,6 +897,8 @@ impl Engine {
             Done::ShareChanged(result, reply) => {
                 let result = result.map(|v| {
                     if let Some(s) = &mut self.session {
+                        self.seq += 1;
+                        s.metadata_changed = self.seq;
                         if let Some(old) = s.sends.iter_mut().find(|x| model::text(x, "id") == model::text(&v, "id")) {
                             *old = v;
                         }
@@ -895,6 +917,8 @@ impl Engine {
             }
             Done::Unshared(id, Ok(_)) | Done::Unshared(id, Err(ApiError::NotFound)) => {
                 if let Some(s) = &mut self.session {
+                    self.seq += 1;
+                    s.metadata_changed = self.seq;
                     s.sends.retain(|v| model::text(v, "id") != Some(&id));
                     s.dirty = true;
                     s.version += 1;
@@ -1035,15 +1059,16 @@ impl Engine {
         let made = made::load(&self.store, &account.id(), &user);
         self.session = Some(Session {
             made, proven: Instant::now(), icons, pictures: HashMap::new(), fetching: HashSet::new(),
-            api: api.clone(), account, profile: Value::Null, folders: vec![], collections: vec![], tree: vec![], sends: vec![], policies: vec![], health: HashMap::new(), version: 0, items: HashMap::new(),
+            api: api.clone(), account, profile: Value::Null, blob_writes: false, folders: vec![], collections: vec![], tree: vec![], sends: vec![], policies: vec![], health: HashMap::new(), version: 0, items: HashMap::new(),
             keys: Arc::new(Keys { user, orgs: HashMap::new() }), touched: HashMap::new(), push,
-            live: false, syncing: true, sync_again: false, collections_changed: 0, revision: None, last_poll: Instant::now(),
-            saved_refresh: first, dirty: false, leaks: HashMap::new(), generated: Default::default(), leaks_checked: false, recheck: false,
+            live: false, syncing: true, sync_again: false, metadata_changed: 0, revision: None, last_poll: Instant::now(),
+            saved_refresh: first, dirty: false, leaks: HashMap::new(), generated: Default::default(), leaks_checked: false, recheck: false, health_day: 0, undo: HashMap::new(),
             ssh_allowed: HashSet::new(), ssh_waiting: HashMap::new(),
         });
         self.emit_accounts();
         if let Some(v) = cached {
             self.load(v);
+            if self.session.is_none() { return; }
         }
         self.emit(Evt::Link(Link::Connecting));
         // After a fresh login the tokens are already in place.
@@ -1072,9 +1097,9 @@ impl Engine {
         s.syncing = false;
         let again = std::mem::take(&mut s.sync_again);
         match r {
-            // A shared folder edit queues a fresh sync. Loading the older tree
-            // even briefly can drop a new destination from a pending move.
-            Ok(_) if s.collections_changed > seq => return self.sync(),
+            // Shared folders and links do not use the per-item merge below.
+            // Discard snapshots that predate a local edit to either list.
+            Ok(_) if s.metadata_changed > seq => return self.sync(),
             Ok(mut v) => {
                 // Changes that arrived while the sync was running win over its snapshot.
                 let newer: Vec<String> = s.touched.iter().filter(|(_, t)| **t > seq).map(|(id, _)| id.clone()).collect();
@@ -1107,9 +1132,26 @@ impl Engine {
         let profile = model::get(&v, "profile").clone();
         let user = s.keys.user.clone();
         let mut orgs = HashMap::new();
-        let private = model::text(&profile, "privateKey")
-            .and_then(|k| user.decrypt(k).ok())
-            .and_then(|der| crypto::parse_private_key(&der).ok());
+        let account = model::get(&profile, "accountKeys");
+        let pair = model::get(account, "publicKeyEncryptionKeyPair");
+        let private = if user.is_modern() || !model::get(account, "signatureKeyPair").is_null() {
+            match user.verify_account(account) {
+                Ok((private, version)) => {
+                    s.blob_writes = version >= 2;
+                    Some(private)
+                }
+                Err(err) => {
+                    s.dirty = false;
+                    self.lock();
+                    self.emit(Evt::Notice(format!("Could not verify account keys. Sign in again. {err}")));
+                    return;
+                }
+            }
+        } else {
+            model::text(pair, "wrappedPrivateKey").or_else(|| model::text(&profile, "privateKey"))
+                .and_then(|k| user.decrypt(k).ok())
+                .and_then(|der| crypto::parse_private_key(&der).ok())
+        };
         if let Some(p) = private {
             for o in model::list(&profile, "organizations") {
                 if let (Some(id), Some(k)) = (model::text(o, "id"), model::text(o, "key")) {
@@ -1287,7 +1329,10 @@ impl Engine {
         if let Some(s) = &mut self.session {
             // Dropping a request tells ssh no; it has given up by now anyway.
             s.ssh_waiting.retain(|_, w| w.since.elapsed() < Duration::from_secs(90));
-            if std::mem::take(&mut s.recheck) {
+            // Expiry alerts also change when the vault stays open overnight.
+            let today = unix_now() / 86_400;
+            if std::mem::take(&mut s.recheck) || s.health_day != today {
+                s.health_day = today;
                 self.check_health();
             }
         }
@@ -1562,6 +1607,10 @@ impl Engine {
     }
 
     fn prepare_save_with(&self, draft: &Draft, passkeys: Option<Value>) -> Result<impl std::future::Future<Output = Result<Value, ApiError>> + Send + 'static, String> {
+        self.prepare_previous(draft, passkeys, None)
+    }
+
+    fn prepare_previous(&self, draft: &Draft, passkeys: Option<Value>, previous: Option<&Item>) -> Result<impl std::future::Future<Output = Result<Value, ApiError>> + Send + 'static, String> {
         let s = self.session.as_ref().ok_or("Not saved. The vault is locked.")?;
         let user_id = model::text(&s.profile, "id").unwrap_or("");
         let original = match &draft.id {
@@ -1580,9 +1629,24 @@ impl Engine {
         } else {
             draft
         };
-        let mut req = model::to_request(draft, original, &s.keys, user_id).ok_or("Not saved. This item can't be encrypted.")?;
-        if let Some(p) = passkeys {
+        let mut req = model::to_request(draft, previous.or(original), &s.keys, user_id).ok_or("Not saved. This item can't be encrypted.")?;
+        if let (Some(_), Some(now)) = (previous, original) {
+            req["lastKnownRevisionDate"] = model::get(&now.raw, "revisionDate").clone();
+        }
+        let fresh_key = if original.is_none() && draft.shared.is_none() {
+            model::text(&req, "key").map(|v| s.keys.user.unwrap_key(v)).transpose().map_err(|e| e.to_string())?
+        } else { None };
+        if let Some(mut p) = passkeys {
+            if let Some(key) = &fresh_key {
+                model::rekey(&mut p, &s.keys.user, key).ok_or("Couldn't encrypt the passkey.")?;
+            }
             model::set_passkeys(&mut req, p);
+        }
+        let was_blob = original.is_some_and(|i| model::text(&i.raw, "data").is_some());
+        let personal = original.map_or(draft.shared.is_none(), |i| i.org.is_none() && draft.shared.is_none());
+        if was_blob || (personal && s.blob_writes && model::text(&req, "key").is_some()) {
+            let key = original.and_then(Item::key).or(fresh_key.as_ref()).ok_or("Missing item key.")?;
+            crate::blob::seal(&mut req, key).map_err(|e| format!("Not saved. {e}"))?;
         }
         let (api, id) = (s.api.clone(), draft.id.clone());
         let shared = draft.shared.as_ref().filter(|_| id.is_none()).map(|x| x.1.clone());

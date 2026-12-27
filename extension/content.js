@@ -13,12 +13,19 @@
     if (runtime?.id) return false;
     if (!signal.aborted) {
       life.abort();
+      hideAccessory();
       watch.disconnect();
       closeMenu();
     }
     return true;
   };
 
+  let config = { mappings: {}, inline: true };
+  const fieldKey = (e) => {
+    const label = e.id || e.name || e.getAttribute("aria-label") || e.placeholder;
+    return label && label.length <= 100 ? [location.pathname, e.tagName, label].join("|") : "";
+  };
+  const mapped = (e) => config.mappings?.[fieldKey(e)];
   const words = (e) => `${e.name} ${e.id} ${e.placeholder} ${e.getAttribute("aria-label") ?? ""}`.toLowerCase();
   const auto = (e) => (e.getAttribute("autocomplete") ?? "").toLowerCase().split(/\s+/);
   const visible = (e) => {
@@ -26,7 +33,7 @@
     const r = e.getBoundingClientRect();
     return r.width > 20 && r.height > 8 && e.checkVisibility({ opacityProperty: true, visibilityProperty: true });
   };
-  const isText = (e) => ["text", "email", "tel", ""].includes(e.type);
+  const isText = (e) => e !== revealed && ["text", "email", "tel", ""].includes(e.type);
 
   // ---- boxes for a one-time code ----
   // Few sites mark them, so mostly the wording has to tell.
@@ -99,13 +106,206 @@
     return isNew(e, [...document.querySelectorAll("input")].filter(visible));
   };
 
+  const cardTokens = new Map([
+    ["cc-number", "number"], ["cc-name", "cardholderName"], ["cc-csc", "code"],
+    ["cc-exp", "expiry"], ["cc-exp-month", "expMonth"], ["cc-exp-year", "expYear"],
+  ]);
+  const cardNumberLabel = (label) => /\b(?:credit ?card|card|cc) ?(?:number|num|no)\b/.test(label);
+  function cardField(e) {
+    if (mapped(e)) return ["number", "expiry"].includes(mapped(e)) ? mapped(e) : undefined;
+    for (const token of auto(e)) if (cardTokens.has(token)) return cardTokens.get(token);
+    const before = e.previousElementSibling;
+    const caption = before?.matches("label, span, legend") ? before.textContent : "";
+    const label = plain([...names(e), caption].join(" "));
+    if (/\b(gift|loyalty|membership|reward) ?card/.test(label)) return;
+    if (/\b(?:ccnum|card pan|cardnumber|creditcardnumber|encryptedcardnumber)\b/.test(label) || /^(?:credit|debit) card$/.test(label)) return "number";
+    if (/\b(?:securitycode|cardcode|cvn|card cid|cv2|encryptedsecuritycode)\b/.test(label)) return "code";
+    if (/\b(?:exp|expiry|expiration) ?(?:date ?)?(?:mm|mo)\b/.test(label)) return "expMonth";
+    if (/\b(?:exp|expiry|expiration) ?(?:date ?)?(?:yy|yyyy|yr)\b/.test(label)) return "expYear";
+    if (cardNumberLabel(label)) return "number";
+    if (/\b(?:cvv2?|cvc2?|csc|card security code|card verification (?:value|code))\b/.test(label)) return "code";
+    if (/\bsecurity code\b/.test(label) && [...(e.form ?? document).querySelectorAll("input")].some((p) =>
+      p.form === e.form && (auto(p).includes("cc-number") || cardNumberLabel(plain(names(p).join(" ")))))) return "code";
+    if (/\b(?:card ?holder(?: name)?|name on (?:the )?card)\b/.test(label)) return "cardholderName";
+    if (/\bexp(?:iry|iration)? ?month\b/.test(label)) return "expMonth";
+    if (/\bexp(?:iry|iration)? ?year\b/.test(label)) return "expYear";
+    if (/\b(?:expiry|expiration|exp ?date|cc exp|mm\s*\/\s*yy(?:yy)?)\b/.test(label)) return "expiry";
+  }
+
+  const skipped = new WeakMap();
+  function fillCard(box, card) {
+    if (!box.isConnected || !visible(box) || cardField(box) !== "number") return "Select the card number field again.";
+    const number = card.number?.replace(/\D/g, "");
+    if (!number) return "This card has no number.";
+    const area = box.form ?? box.closest('[role="dialog"], dialog') ?? document;
+    const fields = [...area.querySelectorAll("input, select")].filter((e) => e.form === box.form && visible(e));
+    const brand = /^4/.test(number) ? /visa/i : /^(5[1-5]|2[2-7])/.test(number) ? /master ?card/i : /^3[47]/.test(number) ? /amex|american express/i : null;
+    const radio = brand && [...area.querySelectorAll('input[type="radio"]')].find((e) =>
+      e.form === box.form && !e.disabled && e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+      brand.test([e.labels?.[0]?.textContent, e.getAttribute("aria-label"), e.value].join(" ")));
+    if (radio && !radio.checked) radio.click();
+    if (!box.isConnected || !visible(box)) return "Select the card number field again.";
+    put(box, number);
+    if (box.value.replace(/\D/g, "") !== number) return "Check the card number.";
+    for (const e of fields) {
+      if (e === box || !e.isConnected || !visible(e)) continue;
+      const key = cardField(e);
+      if (!key || key === "number") continue;
+      tryCardDetail(e, key, card);
+    }
+  }
+
+  function tryCardDetail(e, key, card) {
+    const ok = putCardDetail(e, key, card);
+    const missing = key === "expiry" ? !card.expMonth || !card.expYear : !card[key];
+    if (ok) skipped.delete(e);
+    else skipped.set(e, missing ? "Missing from the selected card" : "No matching option or format");
+    return ok;
+  }
+
+  function putCardDetail(e, key, card) {
+    const month = card.expMonth && card.expMonth.padStart(2, "0");
+    const year = card.expYear?.replace(/^(\d\d)$/, "20$1");
+    let value = card[key];
+    if (key === "expMonth") value = month;
+    if (key === "expYear") value = e.maxLength === 2 ? year?.slice(-2) : year;
+    if (key === "expiry" && month && year) {
+      const long = [6, 7].includes(e.maxLength) || /yyyy/i.test(e.placeholder);
+      const separator = [4, 6].includes(e.maxLength) || e.type === "number" ? "" : "/";
+      value = e.type === "month" ? `${year}-${month}` : month + separator + (long ? year : year.slice(-2));
+    }
+    if (!value) return false;
+    if (e instanceof HTMLSelectElement) {
+      if (key !== "expMonth" && key !== "expYear") return false;
+      const matches = (s) => s.trim() && (key === "expYear" ? [year, year.slice(-2)].includes(s.trim()) : Number(s) === Number(month));
+      const options = [...e.options].filter((o) => !o.disabled && o.value);
+      const option = options.find((o) => matches(o.text)) ?? options.find((o) => matches(o.value)) ??
+        (key === "expMonth" && options.length === 12 && options[Number(month) - 1]);
+      if (!option) return false;
+      e.value = option.value;
+      e.dispatchEvent(new Event("input", { bubbles: true }));
+      e.dispatchEvent(new Event("change", { bubbles: true }));
+      return e.value === option.value;
+    }
+    if (!isBox(e) && e.type !== "month") return false;
+    put(e, value, false);
+    return key === "expiry" ? e.value.replace(/\D/g, "") === value.replace(/\D/g, "") : e.value === value;
+  }
+
+  async function cardChoices(box) {
+    const numbers = [...(box.form ?? document).querySelectorAll("input")].filter((e) => e.form === box.form && visible(e) && cardField(e) === "number");
+    const number = cardField(box) === "number" ? box : numbers.length === 1 ? numbers[0] : null;
+    if (!number) return [];
+    const r = await send({ type: "cards" });
+    theme = r?.theme;
+    if (r?.state === "locked" || r?.state === "closed") return [{ picture: "lock", name: "Unlock Cryptarch", line: "Then click the card number again", act: () => send({ type: "unlock" }) }];
+    return (r?.rows ?? []).map((row) => ({
+      picture: "card", name: row.name, line: row.line || "Saved card",
+      act: async () => {
+        const result = await send({ type: "pick_card", item: row.id });
+        if (!result?.card) return result?.error || "Open or update Cryptarch and try again.";
+        if (menu?.box !== box) return;
+        return fillCard(number, result.card);
+      },
+    }));
+  }
+
+  const identityTokens = new Map(Object.entries({
+    name: "fullName", "given-name": "firstName", "additional-name": "middleName", "family-name": "lastName",
+    organization: "company", email: "email", tel: "phone", "tel-national": "phone",
+    "street-address": "street", "address-line1": "address1", "address-line2": "address2", "address-line3": "address3",
+    "address-level2": "city", "address-level1": "state", "postal-code": "postalCode", country: "country", "country-name": "country",
+  }));
+  const identityLabels = [
+    [/\b(first|given) ?name\b/, "firstName"], [/\bmiddle ?name\b/, "middleName"],
+    [/\b(last ?name|family ?name|surname)\b/, "lastName"], [/\b(full ?name|your name)\b|^name$/, "fullName"],
+    [/\be ?mail\b/, "email"], [/\b(phone|mobile|telephone|tel)\b/, "phone"],
+    [/\b(company|organization)\b/, "company"], [/\b(city|town|locality)\b/, "city"],
+    [/\b(state|province|region)\b/, "state"], [/\b(zip|postal|post) ?(code)?\b/, "postalCode"],
+    [/\bcountry\b/, "country"], [/\b(address ?(line ?)?2|apartment|suite|unit)\b/, "address2"],
+    [/\baddress ?(line ?)?3\b/, "address3"], [/\b(street|address)\b/, "address1"],
+  ];
+  function identityField(e) {
+    if (mapped(e)) return [...identityTokens.values()].includes(mapped(e)) ? mapped(e) : undefined;
+    if (!(isText(e) || e instanceof HTMLSelectElement || e instanceof HTMLTextAreaElement)) return;
+    for (const token of auto(e)) if (identityTokens.has(token)) return identityTokens.get(token);
+    if (e.type === "email") return "email";
+    if (e.type === "tel") return "phone";
+    for (const name of names(e)) {
+      const label = plain(name).trim();
+      if (/password|user ?name|card|security|verification|coupon|promo|search/.test(label)) return;
+      const match = identityLabels.find(([pattern]) => pattern.test(label));
+      if (match) return match[1];
+    }
+  }
+  const section = (e) => auto(e).filter((t) => /^(section-|shipping$|billing$)/.test(t)).join(" ");
+  const identityFilled = new WeakSet();
+  function fillIdentity(box, data) {
+    if (!box.isConnected || !visible(box) || !identityField(box)) return "Select the field again.";
+    const area = box.form ?? box.closest('dialog, [role="dialog"], [role="form"]') ?? document;
+    const values = { ...data, fullName: [data.firstName, data.middleName, data.lastName].filter(Boolean).join(" "),
+      street: [data.address1, data.address2, data.address3].filter(Boolean).join("\n") };
+    const fields = [box, ...area.querySelectorAll("input,textarea,select")];
+    let filled = false;
+    for (const e of new Set(fields)) {
+      if (e.form !== box.form || !visible(e) || cardField(e)) continue;
+      const key = identityField(e);
+      if (!key) continue;
+      skipped.delete(e);
+      if (section(e) !== section(box)) {
+        skipped.set(e, "Different billing or shipping section");
+        continue;
+      }
+      if (e !== box && e.value) {
+        skipped.set(e, "Kept the existing entry");
+        continue;
+      }
+      const value = values[key];
+      if (!value) {
+        skipped.set(e, "Missing from the selected identity");
+        continue;
+      }
+      if (e instanceof HTMLSelectElement) {
+        const match = [...e.options].find((o) => !o.disabled && [o.text, o.value].some((t) => t.trim().toLowerCase() === value.trim().toLowerCase()));
+        if (!match) {
+          skipped.set(e, "No matching dropdown option");
+          continue;
+        }
+        e.value = match.value;
+        e.dispatchEvent(new Event("input", { bubbles: true }));
+        e.dispatchEvent(new Event("change", { bubbles: true }));
+      } else {
+        identityFilled.add(e);
+        put(e, value, false);
+      }
+      if (!e.value) skipped.set(e, "The page rejected the value");
+      filled ||= !!e.value;
+    }
+    if (!filled) return "No matching details saved for these fields.";
+  }
+  async function identityChoices(box) {
+    const r = await send({ type: "identities" });
+    if (r?.theme) theme = r.theme;
+    if (r?.state === "locked" || r?.state === "closed") return [unlockChoice()];
+    return (r?.rows ?? []).map((row) => ({
+      picture: "person", name: row.name, line: row.line || "Fill identity",
+      act: async () => {
+        const result = await send({ type: "pick_identity", item: row.id });
+        if (!result?.identity) return result?.error || "Open or update Cryptarch and try again.";
+        if (menu?.box === box) return fillIdentity(box, result.identity);
+      },
+    }));
+  }
+  const unlockChoice = () => ({ picture: "lock", name: "Unlock Cryptarch", line: "Then click the box again", act: () => send({ type: "unlock" }) });
+
   function find() {
-    const boxes = [...document.querySelectorAll("input")].filter(visible);
-    const digits = findCode(boxes);
+    const boxes = [...document.querySelectorAll("input")].filter((e) => visible(e) && !cardField(e));
+    const mappedCode = boxes.find((e) => mapped(e) === "code");
+    const digits = mappedCode ? [mappedCode] : findCode(boxes);
     const code = digits[0];
-    const passwords = boxes.filter((e) => e.type === "password" && !digits.includes(e));
+    const passwords = boxes.filter((e) => (e.type === "password" || e === revealed) && !digits.includes(e));
     // Sign-up and change-password forms are not logins.
-    const password = passwords.find((e) => {
+    const password = passwords.find((e) => mapped(e) === "password") ?? passwords.find((e) => {
       const same = passwords.filter((p) => p.form === e.form);
       return (same.length === 1 || known.has(e) || auto(e).includes("current-password")) && !isNew(e, boxes);
     });
@@ -119,6 +319,7 @@
       username = boxes.find((e) => isText(e) && !digits.includes(e) &&
         (auto(e).includes("username") || (loginPage && (e.type === "email" || /user|e-?mail|login/.test(words(e))))));
     }
+    username = boxes.find((e) => mapped(e) === "username" && isText(e)) ?? username;
     // Anything else the sign-in asks for before the password, such as an account ID.
     const extra = password
       ? boxes.slice(0, boxes.indexOf(password)).filter((e) => isText(e) && e !== username && !digits.includes(e) && e.form === password.form && !/search/i.test(words(e)))
@@ -145,10 +346,10 @@
   }
   const want = (f) => ({ kinds: kinds(f), boxes: f.extra.slice(0, 20).map(names) });
 
-  function put(e, value) {
+  function put(e, value, focus = true) {
+    if (focus) e.focus();
     // Use the browser's own setter so page frameworks notice the change.
-    e.focus();
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(e, value);
+    Object.getOwnPropertyDescriptor(e instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, "value").set.call(e, value);
     e.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText" }));
     e.dispatchEvent(new Event("change", { bubbles: true }));
   }
@@ -290,6 +491,9 @@
     return e;
   };
   const ICONS = {
+    eye: "M2 12Q12 -3 22 12Q12 27 2 12M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0",
+    person: "M12 4a4 4 0 1 0 0 8a4 4 0 1 0 0-8M5 21a7 7 0 0 1 14 0",
+    card: "M3 5h18v14H3zM3 10h18M6 15h4",
     passkey: "M8 11.5a4 4 0 1 0 0 8a4 4 0 1 0 0-8M11 12.7L19.5 4.2M15.5 8.2l3 3M18 5.7l2 2",
     lock: "M6.5 11h11A1.5 1.5 0 0 1 19 12.5v6a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 18.5v-6A1.5 1.5 0 0 1 6.5 11M8 11V8a4 4 0 0 1 8 0v3",
     dice: "M6.5 4h11A2.5 2.5 0 0 1 20 6.5v11a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 17.5v-11A2.5 2.5 0 0 1 6.5 4M8.7 8.7v.01M15.3 8.7v.01M12 12v.01M8.7 15.3v.01M15.3 15.3v.01",
@@ -348,23 +552,48 @@
 
   // What to offer for a box. `query` is what has been typed into a username box.
   async function choicesFor(box, query) {
+    const field = cardField(box);
+    if (field) return window.isSecureContext && (field === "number" || field === "cardholderName" || field === "code" || field === "expiry") ?
+      cardChoices(box) : [];
     const f = find();
     if ((box.type === "password" && box !== f.password && !f.digits.includes(box)) || (box.type === "text" && newBox(box))) {
       theme = await send({ type: "theme" });
-      const all = [...document.querySelectorAll("input")].filter((p) => visible(p) && p.form === box.form && (p === box || p.type === "password" || newBox(p)));
+      const all = [...document.querySelectorAll("input")].filter((p) => visible(p) && !cardField(p) && p.form === box.form && (p === box || p.type === "password" || newBox(p)));
+      const recent = await send({ type: "recent" });
+      if (recent?.disabled) return [];
       const only = all.length === 1 && box.type === "password";
-      return [{ picture: "dice", name: "Use a generated password", line: "You can save it afterwards", act: async () => {
-        const g = await send({ type: "generate" });
-        if (!g) return;
-        for (const p of all) if (p.isConnected && !auto(p).includes("current-password")) put(p, g.password);
-      } }, ...(only && !auto(box).includes("new-password") ? [{ picture: "lock", name: "Sign in instead", line: "Show the logins saved for this site", act: () => {
+      const insert = (request) => async () => {
+        const g = await send(request);
+        if (menu?.box !== box) return;
+        if (!g?.password) return g?.error ?? "Can't generate here. Try opening the page directly.";
+        // Fill the selected field first. Focusing another field can trigger validation.
+        if (!box.isConnected || !visible(box) || auto(box).includes("current-password")) return "Select the new password field again.";
+        put(box, g.password);
+        if (box.value !== g.password) return "The page rejected the password. Check its requirements.";
+        for (const p of all) {
+          if (p !== box && p.isConnected && visible(p) && !cardField(p) && p.form === box.form && !auto(p).includes("current-password")) put(p, g.password);
+        }
+      };
+      return [{ picture: "dice", name: "Use a generated password", line: "Saved in Generator history", act: insert({ type: "generate" }) },
+        ...(recent?.recent ? [{ picture: "lock", name: "Reuse last generated password", line: recent.when, act: insert({ type: "recover", item: recent.recent }) }] : []),
+        ...(only && !auto(box).includes("new-password") ? [{ picture: "lock", name: "Sign in instead", line: "Show the logins saved for this site", act: () => {
         known.add(box);
         setTimeout(() => openMenu(box));
       } }] : [])];
     }
-    if (![f.username, f.password, ...f.digits, ...f.extra].includes(box)) return [];
+    const identities = window.isSecureContext && identityField(box) && !f.digits.includes(box) && !query ? await identityChoices(box) : [];
+    if (config.aliases && !config.disabled && identityField(box) === "email" && window.isSecureContext && !query) {
+      identities.push({ name: "Create email alias", line: "Use the mailbox configured in settings", picture: "person", act: async () => {
+        const result = await send({ type: "alias" });
+        if (!result?.address) return result?.error || "Cannot create an alias here.";
+        if (document.activeElement === box && visible(box)) put(box, result.address);
+      } });
+    }
+    if (![f.username, f.password, ...f.digits, ...f.extra].includes(box)) return identities;
     const r = await send({ type: "menu", query });
     theme = r?.theme;
+    if (r?.disabled) return [];
+    if (r?.similar) return [{ picture: "lock", name: "Possible lookalike site", line: `Check ${location.hostname} against ${r.similar}`, act: () => null }];
     if (r?.state === "locked" || r?.state === "closed") return [{ picture: "lock", name: "Unlock Cryptarch", line: "Then click the box again", act: () => send({ type: "unlock" }) }];
     return [...await passkeys(query), ...(r?.logins ?? []).map((l) => ({
       ...l,
@@ -375,7 +604,7 @@
         if (v?.error) return v.error;
         fill(v, true);
       },
-    }))];
+    })), ...identities];
   }
 
   // Passkeys for a page that is waiting for one.
@@ -404,9 +633,9 @@
 
   let theme;
   let latest = 0;
-  async function openMenu(box, query = "") {
+  async function openMenu(box, query = "", provided) {
     const mine = ++latest;
-    const choices = await choicesFor(box, query);
+    const choices = provided ?? await choicesFor(box, query);
     // A newer keystroke or click has taken over, or the user has moved on.
     if (mine !== latest || document.activeElement !== box) return;
     // Copies up to 0.10.0 don't stop by themselves, but close their list on this.
@@ -468,10 +697,11 @@
     };
   }
 
-  const isBox = (e) => e instanceof HTMLInputElement && (isText(e) || e.type === "password" || e.type === "number");
+  const isBox = (e) => e instanceof HTMLTextAreaElement || e instanceof HTMLInputElement && (isText(e) || e.type === "password" || e.type === "number");
   const on = (type, work, capture = false) => addEventListener(type, (e) => cutOff() || work(e), { capture, signal });
   let tabbed = 0;
   on("click", (e) => {
+    if (!accessory && e.isTrusted && isBox(e.target)) fieldButtons(e.target);
     if (e.isTrusted && isBox(e.target) && menu?.box !== e.target) openMenu(e.target);
   }, true);
   on("keydown", (e) => {
@@ -490,28 +720,142 @@
   }, true);
   on("input", (e) => {
     if (!e.isTrusted || !isBox(e.target)) return;
+    skipped.delete(e.target);
     // Typing a name narrows the list. What is typed into any other box,
     // passwords above all, is never used as a search.
     if (e.target.type !== "password" && e.target === find().username) openMenu(e.target, e.target.value);
     else closeMenu();
   }, true);
   on("pointerdown", (e) => {
-    if (menu && e.target !== menu.host && e.target !== menu.box) closeMenu();
+    if (menu && e.target !== accessory && e.target !== menu.host && e.target !== menu.box) closeMenu();
   }, true);
   on("scroll", (e) => {
     if (menu && e.target !== menu.host) closeMenu();
   }, true);
   on("resize", (e) => e.isTrusted && closeMenu());
 
+  // Only the focused field gets buttons. Never rewrite the page's layout.
+  let accessory, revealed, contextBox;
+  function hideAccessory() {
+    if (revealed?.type === "text") revealed.type = "password";
+    revealed = null;
+    accessory?.remove();
+    accessory = null;
+  }
+  function togglePassword(e) {
+    if (e === revealed) {
+      e.type = "password";
+      revealed = null;
+    } else if (e.type === "password") {
+      revealed = e;
+      e.type = "text";
+    }
+  }
+  function fieldButtons(box) {
+    hideAccessory();
+    if (!isBox(box) || !config.inline || config.disabled || !visible(box)) return;
+    const f = find();
+    if (!(box.type === "password" || cardField(box) || identityField(box) || mapped(box) || [f.username, f.code].includes(box))) return;
+    const r = box.getBoundingClientRect();
+    if (r.width < 100 || r.height < 18) return;
+    const size = Math.min(24, r.height - 2);
+    const host = document.createElement("div");
+    host.style.cssText = `all:initial;position:fixed;z-index:2147483646;right:${innerWidth - r.right + 4}px;top:${r.top + (r.height - size) / 2}px`;
+    const root = host.attachShadow({ mode: "closed" });
+    const add = (title, name, action) => {
+      const b = el("button");
+      b.title = title;
+      b.setAttribute("aria-label", title);
+      b.tabIndex = -1;
+      b.style.cssText = `all:initial;display:inline-grid;place-items:center;cursor:pointer;background:#29263b;color:#ffce64;border-radius:6px;margin-left:3px;width:${size}px;height:${size}px`;
+      b.append(svg("svg", { width: size * .75, height: size * .75, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 1.8 }, svg("path", { d: ICONS[name] })));
+      b.addEventListener("mousedown", (e) => e.preventDefault());
+      b.addEventListener("click", (e) => {
+        if (e.isTrusted && document.activeElement === box && document.elementFromPoint(e.clientX, e.clientY) === host) action();
+      });
+      root.append(b);
+    };
+    if (box.type === "password" && !box.parentElement.querySelector('button[aria-label*="password" i], [title*="show password" i]')) {
+      add("Show or hide password", "eye", () => togglePassword(box));
+    }
+    add("Open Cryptarch", "lock", () => menu?.box === box ? closeMenu() : openMenu(box));
+    document.documentElement.append(host);
+    accessory = host;
+  }
+  on("focusin", (e) => { if (e.isTrusted) fieldButtons(e.target); }, true);
+  on("focusout", hideAccessory, true);
+  on("blur", hideAccessory);
+  on("scroll", (e) => { if (e.target !== menu?.host) hideAccessory(); }, true);
+  on("resize", hideAccessory);
+  on("contextmenu", (e) => {
+    contextBox = e.isTrusted && isBox(e.target) && visible(e.target) ? e.target : null;
+  }, true);
+
+  const notice = (box, text) => openMenu(box, "", [{ name: "Cryptarch", line: text, act: () => null }]);
+  async function fieldAction(m) {
+    const box = contextBox;
+    contextBox = null;
+    if (!box?.isConnected || !visible(box) || m.origin !== location.origin) return;
+    box.focus();
+    closeMenu();
+    if (m.action === "toggle") return togglePassword(box);
+    if (m.action.startsWith("map:")) {
+      const key = fieldKey(box);
+      if (!key) return notice(box, "This field needs a stable name, ID or label.");
+      const role = m.action.slice(4);
+      if (role === "password" && box.type !== "password") return notice(box, "Choose a masked password field.");
+      const mappings = await send({ type: "map_field", key, role });
+      if (mappings) config.mappings = mappings;
+      return notice(box, mappings ? (role === "clear" ? "Mapping removed" : "Saved for this site") : "Could not save this mapping.");
+    }
+    if (m.disabled) return notice(box, "Autofill is disabled on this site.");
+    if (m.action === "alias") {
+      if (!isText(box)) return notice(box, "Choose an email or text field.");
+      const result = await send({ type: "alias" });
+      if (result?.address && document.activeElement === box) put(box, result.address);
+      else notice(box, result?.error || "Use an HTTPS page for aliases.");
+      return;
+    }
+    const field = m.action;
+    if (field === "password" && box.type !== "password") return notice(box, "Choose a masked password field.");
+    const r = await send({ type: "menu", query: "" });
+    if (r?.similar) return notice(box, "Possible lookalike of " + r.similar);
+    if (r?.state === "locked") return openMenu(box, "", [unlockChoice()]);
+    if (!r?.logins?.length) return notice(box, "No matching logins for this site.");
+    return openMenu(box, "", r.logins.map((l) => ({ ...l, login: true, act: async () => {
+      const result = await send({ type: "pick", item: l.id, kinds: [field], boxes: [] });
+      if (!result?.[field]) return result?.error || "No saved value for this field.";
+      if (document.activeElement === box && visible(box) && (field !== "password" || box.type === "password")) put(box, result[field]);
+    } })));
+  }
+
+  const dragType = "application/x-cryptarch";
+  on("dragover", (e) => {
+    if (e.isTrusted && isBox(e.target) && e.dataTransfer?.types.includes(dragType)) e.preventDefault();
+  }, true);
+  on("drop", async (e) => {
+    const box = e.target;
+    if (!e.isTrusted || !isBox(box) || !e.dataTransfer?.types.includes(dragType)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const [field, token] = e.dataTransfer.getData(dragType).split(":");
+    if (!visible(box) || !token || !["password", "username"].includes(field)) return;
+    box.focus();
+    if (field === "password" && box.type !== "password") return notice(box, "Drop passwords into masked fields.");
+    const result = await send({ type: "drop", token, field });
+    if (!result?.[field]) return notice(box, result?.error || "Drag from a matching login on this site.");
+    if (document.activeElement === box && visible(box) && (field !== "password" || box.type === "password")) put(box, result[field]);
+  }, true);
+
   // ---- offering to save ----
 
   let lastSent = "";
   function submitted(form) {
-    const boxes = [...(form ?? document).querySelectorAll("input")];
+    const boxes = [...(form ?? document).querySelectorAll("input")].filter((e) => !cardField(e) && (!identityFilled.has(e) || identityField(e) === "email"));
     // A one-time code is never something to save.
     const { digits } = find();
     // On sign-up and change forms the new password is the last one filled in.
-    const passwords = boxes.filter((e) => e.type === "password" && e.value && !digits.includes(e) && !auto(e).includes("one-time-code"));
+    const passwords = boxes.filter((e) => (e.type === "password" || e === revealed) && e.value && !digits.includes(e) && !auto(e).includes("one-time-code"));
     const fresh = passwords.filter((e) => auto(e).includes("new-password"));
     const password = (fresh.at(-1) ?? passwords.at(-1))?.value ?? "";
     const first = passwords.length ? boxes.indexOf(passwords[0]) : boxes.length;
@@ -573,13 +917,70 @@
     l.root.append(box);
   }
 
+  // The popup reads this in the extension's isolated world. Field values and
+  // page-provided labels stay in the document. Bind each review to these nodes.
+  let reviewed;
+  window.__cryptarchInspect = () => {
+    const token = crypto.getRandomValues(new Uint32Array(4)).join("-");
+    const login = find();
+    const fields = [];
+    const targets = new Map();
+    const secure = window.isSecureContext && location.protocol === "https:" && self.origin !== "null";
+    const controls = document.querySelectorAll('input:not([type=hidden]), textarea, select');
+    for (const e of controls) {
+      if (fields.length >= 60) break;
+      if (!isBox(e) && e.type !== "month" && !(e instanceof HTMLSelectElement)) continue;
+      const card = cardField(e);
+      const identity = !card && identityField(e);
+      const kind = card || (login.digits.includes(e) ? "one-time code" : e === login.password ? "password" :
+        e === login.username ? "username" : e.type === "password" && newBox(e) ? "new password" : identity);
+      let reason = e.disabled ? "Disabled by the site" : e.readOnly ? "Read-only" : !visible(e) ? "Hidden or too small" :
+        !kind ? "No recognized label or autocomplete hint" : (card || identity) && !secure ? "Requires HTTPS" :
+        card ? "Choose a card below" : identity && e !== login.username ? "Choose an identity in a contact field" :
+        kind === "new password" ? "Click to generate or recover" : "Recognized login field";
+      if (visible(e) && skipped.has(e)) reason = skipped.get(e);
+      if (card && secure && visible(e)) {
+        if (targets.has(card)) {
+          targets.set(card, null);
+          reason = "Multiple matches. Use the form directly.";
+          for (const f of fields) if (f.kind === card && f.reason === "Choose a card below") f.reason = reason;
+        } else targets.set(card, e);
+      }
+      fields.push({ kind: kind || e.type, reason });
+    }
+    reviewed = { token, targets };
+    return { token, origin: location.origin, fields, keys: [...targets].filter(([, e]) => e).map(([key]) => key) };
+  };
+  function fillReviewed(m) {
+    if (!reviewed || reviewed.token !== m.token || location.origin !== m.origin || !window.isSecureContext) return 0;
+    const { targets } = reviewed;
+    reviewed = null;
+    let count = 0;
+    for (const [key, e] of targets) {
+      if (!e?.isConnected || !visible(e) || cardField(e) !== key) continue;
+      if (key === "number") {
+        const number = m.card.number?.replace(/\D/g, "");
+        if (!number) continue;
+        put(e, number, false);
+        if (e.value.replace(/\D/g, "") === number) count++;
+      } else if (tryCardDetail(e, key, m.card)) count++;
+    }
+    return count;
+  }
+
   chrome.runtime.onMessage.addListener((m, sender, reply) => {
     if (sender.id !== chrome.runtime.id || sender.tab) return;
+    if (m.type === "fieldAction") { fieldAction(m); reply(true); }
+    if (m.type === "reviewedCard") reply(fillReviewed(m));
     if (m.type === "scan") reply(want(find()));
     if (m.type === "offer") offer();
     if (m.type === "fill") reply(m.origin === location.origin && fill(m.values, true));
   });
 
-  look();
+  send({ type: "field_settings" }).then((settings) => {
+    if (settings) config = settings;
+    if (isBox(document.activeElement)) fieldButtons(document.activeElement);
+    look();
+  });
   offer();
 })();

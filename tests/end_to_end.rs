@@ -82,9 +82,14 @@ async fn save_edit_trash_and_restore() {
     let a = up(&h);
     let mut d = a.draft();
     d.password = secret("two");
+    d.custom = Some(vec![cryptarch::model::Custom {
+        name: "Expires".into(), value: secret("2020-02-29"), hidden: false, index: None,
+    }]);
     h.send(Cmd::Save(d));
     let b = up(&h);
     assert_eq!((a.id == b.id, b.open().password.as_str()), (true, "two"));
+    let health = cryptarch::health::check(std::slice::from_ref(&b), &Default::default());
+    assert!(health[&b.id].text().contains("Expired"));
     assert_eq!(b.raw["passwordHistory"].as_array().unwrap().len(), 1);
     h.send(Cmd::Trash(b.id.clone()));
     assert!(up(&h).trashed);
@@ -215,9 +220,44 @@ async fn extension_searches_edits_and_saves() {
     assert!(!r.to_string().contains("tomato"), "lists carry no passwords");
     assert_eq!(b.ask(json!({"cmd": "item", "item": id}))["password"], "tomato-Vine-9");
 
+    let recipe = b.ask(json!({"cmd":"generate"}))["recipe"].clone();
+    let on_site = b.ask(json!({"cmd":"generate_here","url":"https://g.example","recipe":{"length":17,"symbols":false}}));
+    assert_eq!(on_site["password"].as_str().unwrap().len(), 17);
+    assert_eq!(b.ask(json!({"cmd":"generate"}))["recipe"], recipe);
+    let star = b.ask(json!({"cmd":"organize","item":id,"field":"favorite"}));
+    assert!(star["undo"].is_string());
+    assert_eq!(b.ask(json!({"cmd":"item","item":id}))["favorite"], true);
+    assert_eq!(b.ask(json!({"cmd":"undo","item":id,"name":star["undo"]}))["saved"], id);
+    assert_eq!(b.ask(json!({"cmd":"item","item":id}))["favorite"], false);
+    let other = b.ask(json!({"cmd":"edit","draft":{"name":"Copy","username":"john.smith@g.example","password":"different","uris":["https://g.example"]}}))["saved"].clone();
+    let pair = b.ask(json!({"cmd":"search","shelf":"duplicates"}));
+    assert_eq!(pair["total"], 2);
+    let rev = |key: &serde_json::Value| pair["rows"].as_array().unwrap().iter().find(|row| row["id"] == *key).unwrap()["revision"].clone();
+    let mismatch = b.ask(json!({"cmd":"merge","item":id,"name":other,"items":[rev(&id),rev(&other)]}));
+    assert!(mismatch["error"].as_str().unwrap().contains("passwords"));
+    let trash = b.ask(json!({"cmd":"trash","item":other}));
+    assert_eq!(b.ask(json!({"cmd":"search","shelf":"duplicates"}))["total"], 0);
+    h.send(Cmd::Refresh);
+    let _ = vault(&h);
+    let restored = b.ask(json!({"cmd":"undo","item":other,"name":trash["undo"]}));
+    assert_eq!(restored["saved"], other, "{restored}");
+    b.ask(json!({"cmd":"trash","item":other}));
+
+    let copy = b.ask(json!({"cmd":"edit","draft":{"name":"Second","username":"john.smith@g.example","password":"tomato-Vine-9","uris":["https://g.example"],"notes":"keep this"}}))["saved"].clone();
+    let pair = b.ask(json!({"cmd":"search","shelf":"duplicates"}));
+    let version = |key: &serde_json::Value| pair["rows"].as_array().unwrap().iter().find(|row| row["id"] == *key).unwrap()["revision"].clone();
+    let combined = b.ask(json!({"cmd":"merge","item":id,"name":copy,"items":[version(&id),version(&copy)]}));
+    assert_eq!(combined["saved"], id);
+    assert!(b.ask(json!({"cmd":"item","item":id}))["notes"].as_str().unwrap().contains("keep this"));
+    assert!(b.ask(json!({"cmd":"trash","item":copy,"field":"merged","query":"stale"}))["error"].is_string());
+    b.ask(json!({"cmd":"trash","item":copy,"field":"merged","query":version(&copy)}));
+    assert_eq!(b.ask(json!({"cmd":"undo","item":id,"name":combined["undo"]}))["saved"], id);
     // Filling is tied to the site unless the user confirms.
     let fill = |url: &str, by_hand: bool, anyway: bool| json!({"cmd": "fill", "item": id, "url": url, "fields": ["password"], "by_hand": by_hand, "anyway": anyway});
     assert_eq!(b.ask(fill("https://g.example/login", false, false))["password"], "tomato-Vine-9");
+    let warning = b.ask(fill("https://g.example.unrelated.com", true, false));
+    assert_eq!(warning["similar"], "g.example");
+    assert!(warning.get("password").is_none());
     assert!(b.ask(fill("https://evil.example", true, false))["password"].is_null());
     assert!(b.ask(fill("https://evil.example", false, true))["password"].is_null());
     assert_eq!(b.ask(fill("https://evil.example", true, true))["password"], "tomato-Vine-9");
@@ -250,7 +290,9 @@ async fn extension_searches_edits_and_saves() {
     assert_eq!(b.ask(json!({"cmd": "search", "shelf": "folder:f1"}))["rows"][0]["name"], "Renamed");
     b.ask(json!({"cmd": "trash", "item": n}));
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(b.ask(json!({"cmd": "search", "shelf": "trash"}))["total"], 1);
+    let deleted = b.ask(json!({"cmd": "search", "shelf": "trash"}));
+    assert_eq!(deleted["total"], 3);
+    assert!(deleted["rows"].as_array().unwrap().iter().any(|row| row["id"] == n));
     let g = b.ask(json!({"cmd": "generate", "recipe": {"style": "Words", "words": 900, "separator": " ", "number": false}}));
     assert_eq!(g["password"].as_str().unwrap().split(' ').count(), 10, "limits hold");
     // A link made and then changed; it stays the same link.
@@ -795,7 +837,7 @@ async fn adds_every_kind_and_folders() {
 
     // A card in an organization's folder.
     let number = ("number".to_string(), secret("5555 5555 5555 4444"));
-    h.send(Cmd::Save(Draft { kind: Kind::Card, name: "Fuel".into(), special: vec![number], shared: Some(("o1".into(), "c2".into())), ..Default::default() }));
+    h.send(Cmd::Save(Draft { kind: Kind::Card, name: "Fuel".into(), special: vec![number, ("expMonth".into(), secret("02")), ("expYear".into(), secret("2020"))], shared: Some(("o1".into(), "c2".into())), ..Default::default() }));
     let card = up(&h);
     assert_eq!((card.subtitle.as_str(), card.org.as_deref(), card.collections.as_slice()), ("Mastercard ••4444", Some("o1"), &["c2".to_string()][..]));
 
@@ -805,14 +847,36 @@ async fn adds_every_kind_and_folders() {
     let print = wait(&h, "pair", |e| if let Evt::Pair { print, .. } = e { Some(print) } else { None });
     h.send(Cmd::Pair { print, allow: true });
     wait(&h, "paired", |e| matches!(e, Evt::Info(_)).then_some(()));
+    let health = cryptarch::health::check(std::slice::from_ref(&card), &Default::default());
+    assert_eq!(health[&card.id].text(), "Expired");
+    let month = card.open().fields.iter().position(|f| f.label == "Expiry month").unwrap();
+    b.ask(json!({"cmd":"copy","item":card.id,"field":month.to_string()}));
+    wait(&h, "protected clipboard", |e| matches!(e, Evt::Copy {secret:true, ..}).then_some(()));
+    let pick = |url: &str, by_hand: bool| json!({"cmd": "fill_card", "item": card.id, "url": url, "by_hand": by_hand});
+    assert!(b.ask(pick("http://shop.example", true))["error"].is_string());
+    assert!(b.ask(pick("https://shop.example", false))["error"].is_string());
+    let filled = b.ask(pick("https://shop.example", true));
+    assert_eq!(filled["card"][1], json!(["number", "5555 5555 5555 4444"]));
+    assert!(filled.get("notes").is_none());
     let f = b.ask(json!({"cmd": "add_folder", "name": "Family"}))["saved"].clone();
     assert!(b.ask(json!({"cmd": "add_folder", "name": "Family"}))["error"].is_string());
     let shelves = b.ask(json!({"cmd": "shelves"}));
     assert!(shelves["folders"].as_array().unwrap().iter().any(|x| x["id"] == f && x["name"] == "Family"));
     assert_eq!(shelves["forms"]["card"][1]["key"], "number");
-    let n = b.ask(json!({"cmd": "edit", "draft": {"kind": "identity", "name": "Sam", "folder": f, "special": [["firstName", "Sam"], ["lastName", "Reyes"]]}}))["saved"].clone();
+    let n = b.ask(json!({"cmd": "edit", "draft": {"kind": "identity", "name": "Sam", "folder": f, "special": [["firstName", "Sam"], ["lastName", "Reyes"], ["passportNumber", "private-id"]]}}))["saved"].clone();
     let i = b.ask(json!({"cmd": "item", "item": n}));
     assert_eq!((i["kind"].as_str(), i["fields"][1]["value"].as_str(), &i["folder"]), (Some("Identity"), Some("Reyes"), &f));
+    let site = "https://shop.example";
+    let identity = b.ask(json!({"cmd":"fill_identity","item":n,"by_hand":true,"url":site}));
+    assert!(identity["identity"].as_array().unwrap().contains(&json!(["firstName","Sam"])));
+    assert!(!identity.to_string().contains("private-id"));
+    assert!(b.ask(json!({"cmd":"fill_identity","item":n,"url":site}))["error"].is_string());
+    let generated = b.ask(json!({"cmd":"generate_here","url":site}));
+    let recent = b.ask(json!({"cmd":"recent_here","url":site}));
+    assert!(recent["recent"].is_string() && recent.get("password").is_none());
+    let recover = |url: &str| json!({"cmd":"recover_here","url":url,"item":recent["recent"],"by_hand":true});
+    assert!(b.ask(recover("https://other.example")).get("password").is_none());
+    assert_eq!(b.ask(recover(site))["password"], generated["password"]);
     let s = b.ask(json!({"cmd": "edit", "draft": {"kind": "note", "name": "Gate", "notes": "4471", "shared": "c4"}}))["saved"].clone();
     assert_eq!(b.ask(json!({"cmd": "item", "item": s}))["collections"], json!(["c4"]));
     assert!(b.ask(json!({"cmd": "edit", "draft": {"kind": "note", "name": "x", "shared": "nope"}}))["error"].is_string());
@@ -1177,4 +1241,36 @@ async fn items_move_into_an_organization_whole() {
     // Within the organization, to another folder.
     let now = saved(Draft { name: "Core switch".into(), ..to(&now, "c1") }).unwrap();
     assert_eq!((now.name.as_str(), &now.collections[..]), ("Core switch", &["c1".to_string()][..]));
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_blob_server_roundtrip() {
+    let m = Mock::start_with_keys(0, None, true, true).await;
+    let h = engine::start(Store::at(dir()), |_| {});
+    sign_in(&h, &m, PASSWORD);
+    vault(&h);
+    let saved = || *wait(&h, "blob save", |e| match e {
+        Evt::Upsert { item, live: false } => Some(item),
+        Evt::Notice(e) if e != "Saved" => panic!("{e}"),
+        _ => None,
+    });
+    h.send(Cmd::Save(Draft { name: "Blob account".into(), username: "alice".into(), password: secret("initial secret"), uris: vec!["https://a.example".into()], ..Default::default() }));
+    let first = saved();
+    let mut draft = first.draft();
+    assert_eq!(draft.password.as_str(), "initial secret");
+    draft.password = secret("changed secret");
+    draft.uris.push("https://b.example".into());
+    h.send(Cmd::Save(draft));
+    let edited = saved();
+    let wire = m.ciphers.lock().unwrap()[&edited.id].clone();
+    assert!(wire["data"].is_string() && wire.get("login").is_none() && wire.get("name").is_none());
+    assert!(!wire.to_string().contains("changed secret"));
+    let other = engine::start(Store::at(dir()), |_| {});
+    sign_in(&other, &m, PASSWORD);
+    let items = vault(&other);
+    let item = items.iter().find(|i| i.id == edited.id).unwrap();
+    assert_eq!(item.draft().password.as_str(), "changed secret");
+    assert_eq!(item.draft().uris.len(), 2);
+    assert_eq!(item.export().unwrap()["passwordHistory"][0]["password"], "initial secret");
 }
