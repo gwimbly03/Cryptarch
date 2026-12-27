@@ -70,7 +70,16 @@ fn main() -> eframe::Result {
         let shell = app.clone();
         eframe::run_native(
             "Cryptarch",
-            eframe::NativeOptions { viewport: view, centered: window == Window::Quick, ..Default::default() },
+            eframe::NativeOptions {
+                viewport: view,
+                centered: window == Window::Quick,
+                // Hyprland can withhold frame callbacks for covered windows.
+                // Keep the event loop free to answer Wayland pings during swaps.
+                vsync: !(cfg!(target_os = "linux")
+                    && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+                    && std::env::var_os("WAYLAND_DISPLAY").is_some()),
+                ..Default::default()
+            },
             Box::new(move |cc| {
                 shell.borrow_mut().opened(&cc.egui_ctx);
                 Ok(Box::new(Shell(shell)))
