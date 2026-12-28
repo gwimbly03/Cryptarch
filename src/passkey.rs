@@ -182,7 +182,13 @@ mod tests {
         let place = Place::check(&Url::parse("https://login.acme.com/").unwrap(), "acme.com").unwrap();
         let wish = Wish { challenge: encode(b"first challenge"), user: encode(b"user-7"), user_name: "sam".into(), ..Default::default() };
         let (stored, made) = create(&wish, &place, true, &vault, "2026-01-01T00:00:00Z").unwrap();
-        assert!(!stored.to_string().contains("acme") && !stored.to_string().contains("sam"));
+        // Random Base64 ciphertext can contain short words such as "sam".
+        // Only the creation timestamp is stored in plaintext.
+        for (field, value) in stored.as_object().unwrap() {
+            if field != "creationDate" {
+                assert!(vault.decrypt_str(value.as_str().unwrap()).is_ok(), "{field} must be encrypted");
+            }
+        }
         let p = Passkey::read(|f| vault.decrypt_str(stored[f].as_str().unwrap()).unwrap(), "").unwrap();
         assert_eq!((p.rp.as_str(), p.user_name.as_str(), encode(&p.id)), ("acme.com", "sam", made["id"].as_str().unwrap().to_owned()));
 

@@ -91,7 +91,7 @@
     const said = plain(names(e).join(" "));
     if (/\b(current|old|existing) ?pass/.test(said)) return false;
     if (NEW.test(said) || clearlyNew(e, boxes)) return true;
-    const area = e.form ?? e.closest("[role=dialog], main, [role=main]") ?? document.body;
+    const area = e.form ?? e.closest("[role=dialog], main, [role=main]") ?? e.getRootNode();
     const buttons = [...area.querySelectorAll("button, input[type=submit], [role=button]")].filter((b) => b.checkVisibility())
       .map((b) => plain(b.value || b.textContent || b.getAttribute("aria-label") || "").trim());
     if (buttons.some((b) => ENTER.test(b))) return false;
@@ -103,7 +103,7 @@
   // A new password's box, also while the page shows what is in it.
   const newBox = (e) => {
     if (e.type !== "password" && !(e.type === "text" && /^(new |confirm |choose a? ?|create a? ?)?pass(word|phrase)\b/.test(plain(names(e)[0] ?? "")))) return false;
-    return isNew(e, [...document.querySelectorAll("input")].filter(visible));
+    return isNew(e, [...e.getRootNode().querySelectorAll("input")].filter(visible));
   };
 
   const cardTokens = new Map([
@@ -298,8 +298,33 @@
   }
   const unlockChoice = () => ({ picture: "lock", name: "Unlock Cryptarch", line: "Then click the box again", act: () => send({ type: "unlock" }) });
 
+  // At the document boundary the browser reports the host, not the input.
+  function focused() {
+    let e = document.activeElement;
+    while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement;
+    return e;
+  }
+
+  // Keep unrelated components separate, especially inputs with no form owner.
   function find() {
-    const boxes = [...document.querySelectorAll("input")].filter((e) => visible(e) && !cardField(e));
+    const active = focused();
+    const preferred = isBox(active) ? active.getRootNode() : document;
+    let best = findIn(preferred);
+    if (preferred !== document) {
+      if (kinds(best).length) return best;
+      best = findIn(document);
+    }
+    for (const root of roots) {
+      if (best.password) break;
+      if (!root.host.isConnected) continue;
+      const fields = findIn(root);
+      if (fields.password || !kinds(best).length) best = fields;
+    }
+    return best;
+  }
+
+  function findIn(root) {
+    const boxes = [...root.querySelectorAll("input")].filter((e) => visible(e) && !cardField(e));
     const mappedCode = boxes.find((e) => mapped(e) === "code");
     const digits = mappedCode ? [mappedCode] : findCode(boxes);
     const code = digits[0];
@@ -331,7 +356,7 @@
 
   // Everything the page calls a box, the best name first.
   function names(e) {
-    const by = (e.getAttribute("aria-labelledby") ?? "").split(/\s+/).map((id) => id && document.getElementById(id)?.textContent);
+    const by = (e.getAttribute("aria-labelledby") ?? "").split(/\s+/).map((id) => id && e.getRootNode().getElementById(id)?.textContent);
     const out = [e.labels?.[0]?.textContent, ...by, e.getAttribute("aria-label"), e.placeholder];
     // Many forms put plain text next to the box instead of a real label.
     for (let p = e.parentElement, n = 0; p && n < 3 && p.querySelectorAll("input").length === 1; p = p.parentElement, n++) {
@@ -354,9 +379,14 @@
     e.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
-  function fill(values, byHand) {
+  function sameFields(a, b) {
+    const fields = (f) => [f.username, f.password, ...f.digits, ...f.extra];
+    const before = fields(a), after = fields(b);
+    return before.length === after.length && before.every((box, i) => box === after[i]);
+  }
+
+  function fill(values, byHand, f = find()) {
     if (!values) return false;
-    const f = find();
     // A different name already typed means a different account; leave it all alone.
     if (!byHand && f.username?.value && values.username && f.username.value !== values.username) return false;
     let done = false;
@@ -386,7 +416,8 @@
     if (!kinds(f).length || (now.length === asked.length && now.every((e, i) => e === asked[i]))) return;
     asked = now;
     try {
-      fill(await chrome.runtime.sendMessage({ type: "page", ...want(f) }), false);
+      const values = await chrome.runtime.sendMessage({ type: "page", ...want(f) });
+      if (values && sameFields(f, find())) fill(values, false, f);
     } catch {
       // The extension was updated or removed; this copy is finished.
       watch.disconnect();
@@ -397,8 +428,31 @@
   const soon = () => {
     if (!timer) timer = setTimeout(() => { timer = 0; look(); }, 150);
   };
-  const watch = new MutationObserver(soon);
-  watch.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["type", "style", "class", "hidden", "disabled"] });
+  // Document observers cannot see mutations inside a shadow root. Discover
+  // hosts once, then inspect only inserted subtrees and newly focused roots.
+  const roots = new Set();
+  const watch = new MutationObserver((records) => {
+    for (const record of records) {
+      for (const node of record.addedNodes) {
+        if (node instanceof Element && node.isConnected) discover(node);
+      }
+    }
+    for (const root of roots) if (!root.host.isConnected) roots.delete(root);
+    soon();
+  });
+  const options = { childList: true, subtree: true, attributes: true, attributeFilter: ["type", "style", "class", "hidden", "disabled"] };
+  function observeRoot(root) {
+    if (!root || roots.has(root)) return;
+    roots.add(root);
+    watch.observe(root, options);
+    discover(root);
+  }
+  function discover(node) {
+    observeRoot(node.shadowRoot);
+    for (const child of node.querySelectorAll("*")) observeRoot(child.shadowRoot);
+  }
+  watch.observe(document.documentElement, options);
+  discover(document.documentElement);
   // Unlocking the app and coming back should fill a form that is already open.
   window.addEventListener("focus", () => { asked = []; soon(); }, { signal });
 
@@ -555,10 +609,10 @@
     const field = cardField(box);
     if (field) return window.isSecureContext && (field === "number" || field === "cardholderName" || field === "code" || field === "expiry") ?
       cardChoices(box) : [];
-    const f = find();
+    const f = findIn(box.getRootNode());
     if ((box.type === "password" && box !== f.password && !f.digits.includes(box)) || (box.type === "text" && newBox(box))) {
       theme = await send({ type: "theme" });
-      const all = [...document.querySelectorAll("input")].filter((p) => visible(p) && !cardField(p) && p.form === box.form && (p === box || p.type === "password" || newBox(p)));
+      const all = [...box.getRootNode().querySelectorAll("input")].filter((p) => visible(p) && !cardField(p) && p.form === box.form && (p === box || p.type === "password" || newBox(p)));
       const recent = await send({ type: "recent" });
       if (recent?.disabled) return [];
       const only = all.length === 1 && box.type === "password";
@@ -586,7 +640,7 @@
       identities.push({ name: "Create email alias", line: "Use the mailbox configured in settings", picture: "person", act: async () => {
         const result = await send({ type: "alias" });
         if (!result?.address) return result?.error || "Cannot create an alias here.";
-        if (document.activeElement === box && visible(box)) put(box, result.address);
+        if (focused() === box && visible(box)) put(box, result.address);
       } });
     }
     if (![f.username, f.password, ...f.digits, ...f.extra].includes(box)) return identities;
@@ -600,9 +654,9 @@
       login: true,
       line: l.protected ? `${l.line}, asks for your master password` : l.line,
       act: async () => {
-        const v = await send({ type: "pick", item: l.id, ...want(find()) });
+        const v = await send({ type: "pick", item: l.id, ...want(f) });
         if (v?.error) return v.error;
-        fill(v, true);
+        if (focused() === box && visible(box) && sameFields(f, findIn(box.getRootNode()))) fill(v, true, f);
       },
     })), ...identities];
   }
@@ -637,7 +691,7 @@
     const mine = ++latest;
     const choices = provided ?? await choicesFor(box, query);
     // A newer keystroke or click has taken over, or the user has moved on.
-    if (mine !== latest || document.activeElement !== box) return;
+    if (mine !== latest || focused() !== box) return;
     // Copies up to 0.10.0 don't stop by themselves, but close their list on this.
     if (window.__cryptarchLate) dispatchEvent(new Event("resize"));
     if (!choices.length) return closeMenu();
@@ -698,36 +752,36 @@
   }
 
   const isBox = (e) => e instanceof HTMLTextAreaElement || e instanceof HTMLInputElement && (isText(e) || e.type === "password" || e.type === "number");
-  const on = (type, work, capture = false) => addEventListener(type, (e) => cutOff() || work(e), { capture, signal });
+  const on = (type, work, capture = false) => addEventListener(type, (e) => cutOff() || work(e, e.composedPath()[0]), { capture, signal });
   let tabbed = 0;
-  on("click", (e) => {
-    if (!accessory && e.isTrusted && isBox(e.target)) fieldButtons(e.target);
-    if (e.isTrusted && isBox(e.target) && menu?.box !== e.target) openMenu(e.target);
+  on("click", (e, target) => {
+    if (!accessory && e.isTrusted && isBox(target)) fieldButtons(target);
+    if (e.isTrusted && isBox(target) && menu?.box !== target) openMenu(target);
   }, true);
-  on("keydown", (e) => {
+  on("keydown", (e, target) => {
     if (!e.isTrusted) return;
     tabbed = e.key === "Tab" ? performance.now() : 0;
     if (menu) menu.key(e);
-    else if (e.key === "ArrowDown" && isBox(e.target)) openMenu(e.target);
-    if (e.key === "Enter" && isBox(e.target)) submitted(e.target.form);
+    else if (e.key === "ArrowDown" && isBox(target)) openMenu(target);
+    if (e.key === "Enter" && isBox(target)) submitted(target.form ?? target.getRootNode());
   }, true);
   // Moving on with the keyboard offers a new password as a click does.
-  on("focusin", (e) => {
-    if (e.isTrusted && performance.now() - tabbed < 500 && isBox(e.target) && newBox(e.target)) openMenu(e.target);
+  on("focusin", (e, target) => {
+    if (e.isTrusted && performance.now() - tabbed < 500 && isBox(target) && newBox(target)) openMenu(target);
   }, true);
-  on("focusout", (e) => {
-    if (menu?.box === e.target && document.hasFocus()) closeMenu();
+  on("focusout", (e, target) => {
+    if (menu?.box === target && document.hasFocus()) closeMenu();
   }, true);
-  on("input", (e) => {
-    if (!e.isTrusted || !isBox(e.target)) return;
-    skipped.delete(e.target);
+  on("input", (e, target) => {
+    if (!e.isTrusted || !isBox(target)) return;
+    skipped.delete(target);
     // Typing a name narrows the list. What is typed into any other box,
     // passwords above all, is never used as a search.
-    if (e.target.type !== "password" && e.target === find().username) openMenu(e.target, e.target.value);
+    if (target.type !== "password" && target === find().username) openMenu(target, target.value);
     else closeMenu();
   }, true);
-  on("pointerdown", (e) => {
-    if (menu && e.target !== accessory && e.target !== menu.host && e.target !== menu.box) closeMenu();
+  on("pointerdown", (e, target) => {
+    if (menu && target !== accessory && target !== menu.host && target !== menu.box) closeMenu();
   }, true);
   on("scroll", (e) => {
     if (menu && e.target !== menu.host) closeMenu();
@@ -754,7 +808,7 @@
   function fieldButtons(box) {
     hideAccessory();
     if (!isBox(box) || !config.inline || config.disabled || !visible(box)) return;
-    const f = find();
+    const f = findIn(box.getRootNode());
     if (!(box.type === "password" || cardField(box) || identityField(box) || mapped(box) || [f.username, f.code].includes(box))) return;
     const r = box.getBoundingClientRect();
     if (r.width < 100 || r.height < 18) return;
@@ -771,7 +825,7 @@
       b.append(svg("svg", { width: size * .75, height: size * .75, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 1.8 }, svg("path", { d: ICONS[name] })));
       b.addEventListener("mousedown", (e) => e.preventDefault());
       b.addEventListener("click", (e) => {
-        if (e.isTrusted && document.activeElement === box && document.elementFromPoint(e.clientX, e.clientY) === host) action();
+        if (e.isTrusted && focused() === box && document.elementFromPoint(e.clientX, e.clientY) === host) action();
       });
       root.append(b);
     };
@@ -782,13 +836,22 @@
     document.documentElement.append(host);
     accessory = host;
   }
-  on("focusin", (e) => { if (e.isTrusted) fieldButtons(e.target); }, true);
+  on("focusin", (e, target) => {
+    if (e.isTrusted) {
+      const root = target.getRootNode();
+      if (root instanceof ShadowRoot && !roots.has(root)) {
+        observeRoot(root);
+        soon();
+      }
+      fieldButtons(target);
+    }
+  }, true);
   on("focusout", hideAccessory, true);
   on("blur", hideAccessory);
-  on("scroll", (e) => { if (e.target !== menu?.host) hideAccessory(); }, true);
+  on("scroll", (e, target) => { if (target !== menu?.host) hideAccessory(); }, true);
   on("resize", hideAccessory);
-  on("contextmenu", (e) => {
-    contextBox = e.isTrusted && isBox(e.target) && visible(e.target) ? e.target : null;
+  on("contextmenu", (e, target) => {
+    contextBox = e.isTrusted && isBox(target) && visible(target) ? target : null;
   }, true);
 
   const notice = (box, text) => openMenu(box, "", [{ name: "Cryptarch", line: text, act: () => null }]);
@@ -812,7 +875,7 @@
     if (m.action === "alias") {
       if (!isText(box)) return notice(box, "Choose an email or text field.");
       const result = await send({ type: "alias" });
-      if (result?.address && document.activeElement === box) put(box, result.address);
+      if (result?.address && focused() === box) put(box, result.address);
       else notice(box, result?.error || "Use an HTTPS page for aliases.");
       return;
     }
@@ -825,16 +888,16 @@
     return openMenu(box, "", r.logins.map((l) => ({ ...l, login: true, act: async () => {
       const result = await send({ type: "pick", item: l.id, kinds: [field], boxes: [] });
       if (!result?.[field]) return result?.error || "No saved value for this field.";
-      if (document.activeElement === box && visible(box) && (field !== "password" || box.type === "password")) put(box, result[field]);
+      if (focused() === box && visible(box) && (field !== "password" || box.type === "password")) put(box, result[field]);
     } })));
   }
 
   const dragType = "application/x-cryptarch";
-  on("dragover", (e) => {
-    if (e.isTrusted && isBox(e.target) && e.dataTransfer?.types.includes(dragType)) e.preventDefault();
+  on("dragover", (e, target) => {
+    if (e.isTrusted && isBox(target) && e.dataTransfer?.types.includes(dragType)) e.preventDefault();
   }, true);
-  on("drop", async (e) => {
-    const box = e.target;
+  on("drop", async (e, target) => {
+    const box = target;
     if (!e.isTrusted || !isBox(box) || !e.dataTransfer?.types.includes(dragType)) return;
     e.preventDefault();
     e.stopImmediatePropagation();
@@ -844,7 +907,7 @@
     if (field === "password" && box.type !== "password") return notice(box, "Drop passwords into masked fields.");
     const result = await send({ type: "drop", token, field });
     if (!result?.[field]) return notice(box, result?.error || "Drag from a matching login on this site.");
-    if (document.activeElement === box && visible(box) && (field !== "password" || box.type === "password")) put(box, result[field]);
+    if (focused() === box && visible(box) && (field !== "password" || box.type === "password")) put(box, result[field]);
   }, true);
 
   // ---- offering to save ----
@@ -853,7 +916,7 @@
   function submitted(form) {
     const boxes = [...(form ?? document).querySelectorAll("input")].filter((e) => !cardField(e) && (!identityFilled.has(e) || identityField(e) === "email"));
     // A one-time code is never something to save.
-    const { digits } = find();
+    const { digits, username: loginName } = findIn(form?.getRootNode() ?? document);
     // On sign-up and change forms the new password is the last one filled in.
     const passwords = boxes.filter((e) => (e.type === "password" || e === revealed) && e.value && !digits.includes(e) && !auto(e).includes("one-time-code"));
     const fresh = passwords.filter((e) => auto(e).includes("new-password"));
@@ -861,9 +924,9 @@
     const first = passwords.length ? boxes.indexOf(passwords[0]) : boxes.length;
     // Two-page sign-ins often repeat the name in a hidden box on the second page.
     const texts = boxes.slice(0, first).filter((e) => (isText(e) || e.type === "hidden") && e.value && !digits.includes(e));
-    const name = texts.find((e) => auto(e).includes("username")) ?? texts.findLast((e) => e.type !== "hidden" && /\b(user ?name|user ?id|login|e ?mail)\b/.test(plain(names(e).join(" ")))) ?? texts.filter((e) => e.type !== "hidden").at(-1) ?? find().username;
+    const name = texts.find((e) => auto(e).includes("username")) ?? texts.findLast((e) => e.type !== "hidden" && /\b(user ?name|user ?id|login|e ?mail)\b/.test(plain(names(e).join(" ")))) ?? texts.filter((e) => e.type !== "hidden").at(-1) ?? loginName;
     const username = name?.value ?? "";
-    if (!password && !(username && name === find().username)) return;
+    if (!password && !(username && name === loginName)) return;
     const others = password ? boxes.slice(0, first).filter((e) => isText(e) && visible(e) && e !== name && e.value && !digits.includes(e) && !auto(e).includes("one-time-code") && !/search/i.test(words(e))) : [];
     const extras = others.slice(0, 5).map((e) => ({ label: names(e)[0] ?? "", names: names(e), value: e.value }));
     const key = JSON.stringify([username, password, extras]);
@@ -979,7 +1042,8 @@
 
   send({ type: "field_settings" }).then((settings) => {
     if (settings) config = settings;
-    if (isBox(document.activeElement)) fieldButtons(document.activeElement);
+    const active = focused();
+    if (isBox(active)) fieldButtons(active);
     look();
   });
   offer();
