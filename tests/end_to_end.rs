@@ -1163,7 +1163,9 @@ async fn generated_passwords_are_remembered_encrypted() {
     h.send(Cmd::Made(secret("second-Try-2")));
     made(&h, &["second-Try-2", "first-Try-1"]);
     let file = home(&d, &m).join("generated.json");
-    assert!(!std::fs::read_to_string(&file).unwrap().contains("Try"));
+    // Short fragments like "Try" also occur in random Base64 ciphertext.
+    let stored = std::fs::read_to_string(&file).unwrap();
+    assert!(!stored.contains("first-Try-1") && !stored.contains("second-Try-2"));
     drop(h);
 
     // Still there after a restart, once unlocked.

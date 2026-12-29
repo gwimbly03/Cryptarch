@@ -41,12 +41,14 @@ async function evaluate(expression) {
 }
 
 try {
-  for (const nested of [false, true]) {
+  for (const layout of ["ordinary", "nested", "reddit-password", "reddit-username"]) {
     sessionId = undefined;
     const { targetId } = await call("Target.createTarget", { url: "about:blank" });
     ({ sessionId } = await call("Target.attachToTarget", { targetId, flatten: true }));
     await evaluate(`
       const messages = [];
+      addEventListener("error", e => messages.push({type:"error",message:e.message}));
+      addEventListener("unhandledrejection",e=>messages.push({type:"error",message:String(e.reason)}));
       window.chrome ??= {};
       chrome.runtime = { id: "test", onMessage: { addListener() {} },
         async sendMessage(m) {
@@ -56,20 +58,33 @@ try {
         }
       };
       const shadow = parent => parent.appendChild(document.createElement("div")).attachShadow({mode:"open"});
-      const root = ${nested} ? shadow(shadow(document.body)) : document.body;
+      const root = ${layout === "nested"} ? shadow(shadow(document.body)) : document.body;
       ${script}
     `);
     // Insert the form after the initial scan.
     await evaluate(`
       root.innerHTML = '<form><input autocomplete="username"><input type="password" autocomplete="current-password"></form>';
       const [user, pass] = root.querySelectorAll("input");
+      if (${layout.startsWith("reddit")}) {
+        root.innerHTML = "<faceplate-form><fieldset></fieldset><fieldset></fieldset></faceplate-form>";
+        user.autocomplete = "username webauthn";
+        for (const [i, field] of [user, pass].entries()) {
+          const host = document.createElement("faceplate-text-input");
+          root.querySelectorAll("fieldset")[i].append(host);
+          host.attachShadow({ mode: "open" }).append(field);
+        }
+      }
       const unrelated = shadow(document.body);
       unrelated.innerHTML = '<input type="password" autocomplete="current-password">';
       pass.click();
     `);
     await delay(350);
     assert.equal(await evaluate('messages.some(m => m.type === "menu")'), false, "synthetic click");
-    const {x,y} = await evaluate('const r = pass.getBoundingClientRect(); ({x:r.x+10,y:r.y+10})');
+    const {x,y} = await evaluate(`
+      const selected = ${layout === "reddit-username"} ? user : pass;
+      const r = selected.getBoundingClientRect();
+      ({x:r.x+10,y:r.y+10})
+    `);
     for (const type of ["mousePressed", "mouseReleased"])
       await call("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
     await delay(350); // menu rejects interactions during its first 250 ms
@@ -77,6 +92,7 @@ try {
     assert.deepEqual(await evaluate('messages.find(m => m.type === "page")?.kinds'), ["username", "password"]);
     for (const key of ["ArrowDown", "Enter"])
       await call("Input.dispatchKeyEvent", { type: "keyDown", key });
+    assert.deepEqual(await evaluate('messages.find(m => m.type === "pick")?.kinds'), ["username", "password"]);
     assert.deepEqual(await evaluate("[user.value, pass.value]"), ["demo", "fixture"]);
     assert.equal(await evaluate('unrelated.querySelector("input").value'), "");
 
@@ -89,9 +105,10 @@ try {
     `);
     for (const type of ["mousePressed", "mouseReleased"])
       await call("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
-    await evaluate('user.focus(); release({ state: "locked" })');
+    await evaluate('(selected === user ? pass : user).focus(); release({ state: "locked" })');
     assert.equal(await evaluate('!!document.querySelector(":popover-open")'), false, "stale prompt");
-    console.log(nested ? "Nested shadow login passed" : "Ordinary login passed");
+    assert.deepEqual(await evaluate('messages.filter(m => m.type === "error")'), []);
+    console.log(layout, "login passed");
   }
 } finally {
   sessionId = undefined;

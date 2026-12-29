@@ -325,6 +325,24 @@
 
   function findIn(root) {
     const boxes = [...root.querySelectorAll("input")].filter((e) => visible(e) && !cardField(e));
+    // Reddit wraps each login input in its own component and fieldset.
+    // Only join an unambiguous, explicitly marked pair in the same form.
+    const form = root.host?.closest("faceplate-form");
+    if (form && boxes.length === 1 && !boxes[0].form) {
+      const candidates = [];
+      for (const host of form.querySelectorAll("faceplate-text-input")) {
+        if (host.closest("faceplate-form") !== form || !host.shadowRoot) continue;
+        for (const input of host.shadowRoot.querySelectorAll("input")) {
+          if (!input.form && visible(input) && !cardField(input) &&
+              (input.type === "password" || (isText(input) && auto(input).includes("username")))) candidates.push(input);
+        }
+      }
+      const [user, pass] = candidates;
+      if (candidates.length === 2 && candidates.includes(boxes[0]) && isText(user) &&
+          pass.type === "password" && auto(pass).includes("current-password")) {
+        boxes.splice(0, 1, user, pass);
+      }
+    }
     const mappedCode = boxes.find((e) => mapped(e) === "code");
     const digits = mappedCode ? [mappedCode] : findCode(boxes);
     const code = digits[0];
@@ -829,7 +847,7 @@
       });
       root.append(b);
     };
-    if (box.type === "password" && !box.parentElement.querySelector('button[aria-label*="password" i], [title*="show password" i]')) {
+    if (box.type === "password" && !box.parentNode?.querySelector('button[aria-label*="password" i], [title*="show password" i]')) {
       add("Show or hide password", "eye", () => togglePassword(box));
     }
     add("Open Cryptarch", "lock", () => menu?.box === box ? closeMenu() : openMenu(box));
