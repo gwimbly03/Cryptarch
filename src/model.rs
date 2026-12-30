@@ -299,7 +299,21 @@ impl Item {
                 None => k.clone(),
             };
             if !get(&raw, "data").is_null() {
-                crate::blob::open(&mut raw, &k)?;
+                // Bitwarden also returns the serialized legacy fields in data.
+                // Drop that duplicate so saves don't mistake it for a sealed item.
+                let duplicate = text(&raw, "name").is_some_and(|name| {
+                    text(&raw, "data").and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .is_some_and(|data| {
+                            text(&data, "name") == Some(name)
+                                && !["format_version", "wrapped_cek", "envelope"]
+                                    .iter().any(|field| data.get(field).is_some())
+                        })
+                });
+                if duplicate {
+                    map_remove(&mut raw, "data");
+                } else {
+                    crate::blob::open(&mut raw, &k)?;
+                }
             }
             let name = k.decrypt_str(text(&raw, "name").ok_or(CryptoError::Unsupported)?)?;
             Ok((k, name.to_string()))
@@ -903,6 +917,26 @@ mod tests {
         let got = arrange(vec![f("Work/Servers/DB", None), f("Work", None), f("Home/Bills", None), f("work extras", None), f("Work/Servers", None), f("Work/X", Some("Acme"))]);
         let shape: Vec<_> = got.iter().map(|f| (f.depth, f.label.as_str())).collect();
         assert_eq!(shape, [(0, "Home/Bills"), (0, "Work"), (1, "Servers"), (2, "DB"), (0, "work extras"), (0, "Work/X")]);
+    }
+
+    #[test]
+    fn bitwarden_legacy_data_alongside_encrypted_fields() {
+        let keys = Keys { user: SymKey::generate(), orgs: Default::default() };
+        let key = SymKey::generate();
+        let name = key.encrypt(b"Mail");
+        let username = key.encrypt(b"user");
+        let mut raw = json!({
+            "id":"a", "type":1, "key":keys.user.wrap_key(&key),
+            "name":name, "login":{"username":username},
+            "data":json!({"Name":name,"Username":username}).to_string()
+        });
+        let item = Item::from_raw(raw.clone(), &keys).unwrap();
+        assert_eq!(item.broken, None);
+        assert_eq!(item.name, "Mail");
+        assert_eq!(item.subtitle, "user");
+        assert!(get(&item.raw, "data").is_null());
+        raw["data"] = json!(json!({"format_version":1,"Name":name}).to_string());
+        assert!(Item::from_raw(raw, &keys).unwrap().broken.is_some());
     }
 
     #[test]
