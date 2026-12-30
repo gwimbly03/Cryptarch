@@ -567,6 +567,41 @@ onto `main`:
 Once everything passes on `main`, it adds the tag `v0.11.0` and publishes the packages under
 **Releases**. A push without a new number is only tested.
 
+### Chrome Web Store publishing
+
+Each new GitHub release can submit its Chrome ZIP to the existing
+[Cryptarch listing](https://chromewebstore.google.com/detail/oabflpgdoejckakkdhihmnibgccieeco).
+Google publishes it after review. The workflow removes the unpacked build's
+manifest key in memory and leaves the GitHub download unchanged.
+
+#### One-time setup for gwimbly03/Cryptarch
+
+1. Choose a new Google Cloud project in [Cloud Shell](https://shell.cloud.google.com/).
+   Review [the setup script](tools/setup-chrome.sh), then run the following with your project ID.
+   It creates a dedicated service account and limits GitHub's short-lived access
+   to the Chrome workflow on this repository's main branch.
+
+   ```sh
+   curl -fsSLO https://raw.githubusercontent.com/gwimbly03/Cryptarch/main/tools/setup-chrome.sh
+   bash setup-chrome.sh YOUR_PROJECT_ID
+   ```
+
+2. In the [Web Store dashboard](https://chrome.google.com/webstore/devconsole/),
+   select the publisher that owns Cryptarch. Under **Publisher → Settings**,
+   copy the publisher ID and link the printed service account email for API access.
+3. In [GitHub Actions variables](https://github.com/gwimbly03/Cryptarch/settings/variables/actions),
+   create `CWS_SERVICE_ACCOUNT` and `CWS_PROVIDER` using the printed values.
+   Set `CWS_PUBLISHER_ID` last to enable automatic submission. These are identifiers.
+   No Google private key or refresh token is needed.
+
+For an existing release, check that its version is newer than the store version
+and no review is pending. In [Chrome Web Store Actions](https://github.com/gwimbly03/Cryptarch/actions/workflows/chrome.yml),
+choose **Run workflow** on **main** to submit the latest GitHub release.
+This sends a real submission. If a run fails, check the dashboard before retrying.
+Removing `CWS_PUBLISHER_ID` pauses automatic submissions.
+
+### Desktop update signing
+
 For the app to offer releases as updates, they have to be signed. Set that up once with
 `python tools/update.py key`, which says what to do with the key. The release job signs every
 release from then on. Copies of the app from before that have to be updated by hand.
