@@ -963,9 +963,10 @@
   let asking = false;
   async function offer() {
     if (window !== top || asking) return;
-    const o = await send({ type: "offer" });
-    if (!o) return;
+    // Both the page timer and the background notification can request this offer.
     asking = true;
+    const o = await send({ type: "offer" });
+    if (!o) { asking = false; return; }
     const l = layer("top:14px;right:14px;");
     const box = el("div", "", `box ask${shade(o.theme)}`);
     tint(box, o.theme);
@@ -979,7 +980,10 @@
       const b = el("button", label, answer === "save" ? "go" : "");
       b.addEventListener("click", async (e) => {
         if (!l.genuine(e)) return;
-        const r = await send({ type: "answer", answer });
+        const reply = send({ type: "answer", answer });
+        // Dismiss locally even if the background offer has expired.
+        if (answer === "no") return done();
+        const r = await reply;
         if (r?.error) text.textContent = r.error;
         else if (answer === "save") {
           head.replaceChildren(emblem(), el("b", "Saved in Cryptarch"));

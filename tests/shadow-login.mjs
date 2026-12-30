@@ -50,7 +50,8 @@ try {
       addEventListener("error", e => messages.push({type:"error",message:e.message}));
       addEventListener("unhandledrejection",e=>messages.push({type:"error",message:String(e.reason)}));
       window.chrome ??= {};
-      chrome.runtime = { id: "test", onMessage: { addListener() {} },
+      let receive;
+      chrome.runtime = { id: "test", onMessage: { addListener(fn) { receive = fn; } },
         async sendMessage(m) {
           messages.push(m);
           if (m.type === "menu") return { logins: [{ id: "1", name: "Demo", line: "Login" }] };
@@ -109,6 +110,34 @@ try {
     assert.equal(await evaluate('!!document.querySelector(":popover-open")'), false, "stale prompt");
     assert.deepEqual(await evaluate('messages.filter(m => m.type === "error")'), []);
     console.log(layout, "login passed");
+    if (layout === "ordinary") {
+      await evaluate(`
+        const attach = Element.prototype.attachShadow;
+        let promptRoot;
+        Element.prototype.attachShadow = function(opts) {
+          return promptRoot = attach.call(this, opts);
+        };
+        chrome.runtime.sendMessage = async m => {
+          messages.push(m);
+          if (m.type === "offer") return { username: "demo", host: "example.org" };
+          if (m.type === "answer") return { error: "Offer expired" };
+        };
+        // The background notification and the page timer can arrive together.
+        const notify = () => receive({type:"offer"}, {id:"test"});
+        notify(); notify();
+      `);
+      await delay(350);
+      assert.equal(await evaluate('document.querySelectorAll(":popover-open").length'), 1, "duplicate save prompts");
+      const point = await evaluate(`(() => {
+        const b = [...promptRoot.querySelectorAll("button")].find(b => b.textContent === "Not now");
+        const r = b.getBoundingClientRect();
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      })()`);
+      for (const type of ["mousePressed", "mouseReleased"])
+        await call("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+      assert.equal(await evaluate('!!document.querySelector(":popover-open")'), false, "dismiss expired offer");
+      assert.deepEqual(await evaluate('messages.filter(m => m.type === "answer")'), [{type:"answer", answer:"no"}]);
+    }
   }
 } finally {
   sessionId = undefined;
